@@ -252,3 +252,41 @@ def test_postonly_execution_status_unknown_retains_accepted_order_and_shield(off
     eng.poll_postonly()
     assert not eng.st["intents"] and eng.st["pos"][DOGE]["entry_qty"] == "100"
     assert sum(c[0] == "limit_postonly" for c in offline.fx.calls) == 1
+
+
+def test_r_forming_bar_not_yet_published_is_retried_not_invalid(tmp_path, monkeypatch):
+    """Live 2026-11-30: a few seconds into minute i REST had not published the forming 1m bar / mark of minute i yet,
+    and R took that for the research gap - every R long since 11/25 was dropped as R_invalid. Missing now = retry the
+    minute; a real gap (the ok=False filler RestMarket writes once minute i+1 exists) stays R_invalid."""
+    from live_v6.strategies import bundle_v5_signals as SG
+    records = []
+    port, market = EnginePort(), SynthMarket()
+    port.observe = lambda stage, **kw: records.append(dict(stage=stage, **kw))
+    cfg = BundleConfig(atomic=True, risk_pct=(0, 0, 8, 0), schedule_path=str(tmp_path / "missing.csv"))
+    driver = BundleDriver(market, port, cfg)
+    i = (EVENT // 5 + 1) * 5
+    market.now = i
+    feat = (1, 99.0, 103.0, 0.5)
+    monkeypatch.setattr(SG, "S", (DOGE,))
+    monkeypatch.setattr(driver, "_retest_step", lambda sym, k: feat if k == i else None)
+    full_bar, full_mark = market.bar, market.mark
+    missing = {"bar": True, "mark": True}
+    monkeypatch.setattr(market, "bar", lambda s, k, forming=False: None if k == i and missing["bar"] else full_bar(s, k, forming))
+    monkeypatch.setattr(market, "mark", lambda s, k, forming=False: None if k == i and missing["mark"] else full_mark(s, k, forming))
+    def r_checks():
+        done = [r for r in records if r["stage"] == "minute_complete"]
+        return [c for c in done[-1]["checks"] if c["comp"] == "R"] if done else []
+    assert not driver.process(i) and not r_checks()              # bar not published yet: retried, nothing reported
+    missing["bar"] = False
+    assert not driver.process(i) and not r_checks()              # mark still not published: retried
+    assert [r["stage"] for r in records].count("minute_retry") >= 1
+    missing["mark"] = False
+    assert driver.process(i)
+    [n] = r_checks()
+    assert n["why"] != "R_invalid"
+    driver2 = BundleDriver(market, port, cfg)
+    monkeypatch.setattr(driver2, "_retest_step", lambda sym, k: feat if k == i else None)
+    monkeypatch.setattr(market, "mark", lambda s, k, forming=False: dict(full_mark(s, k, forming), ok=False) if k == i else full_mark(s, k, forming))
+    assert driver2.process(i)
+    [n] = r_checks()
+    assert n["why"] == "R_invalid"                               # a real gap: unchanged research behaviour
