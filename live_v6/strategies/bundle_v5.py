@@ -366,6 +366,11 @@ class BundleDriver:
                     continue
                 b = self.m.bar(sym, i, True)
                 mk = self.m.mark(sym, i, True)
+                if self.cfg.atomic and (b is None or mk is None):
+                    # live 2026-11-30: a few seconds into minute i REST often has not published the forming contract /
+                    # mark bar yet - that is "not yet", not the research gap (`valid` False). Roll the minute back and
+                    # retry; once minute i+1 exists a real gap comes back as the ok=False filler and is R_invalid.
+                    raise DataNotReady(f"{sym} forming 1m {'bar' if b is None else 'mark'} {kst(i)}")
                 f = self.m.filters(sym)
                 ok = b is not None and b.get("ok", True) and mk is not None and mk.get("ok", True)   # p14 `valid`
                 sig, why = SG.r_candidate(sym, i, feat, b["o"] if b else NAN, f[3], valid=ok)
