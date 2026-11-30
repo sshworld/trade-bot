@@ -9,6 +9,54 @@ from live_v6.tgcmd import status_text
 from .test_bundle_tp import TP, _open, _stops, _tp1_px, _tps
 from .test_bundle_v5 import _bundle_eng, _intent
 from .test_faults import DOGE, SOL
+from .test_live_log import attach, lines
+
+
+def test_protection_log_distinguishes_planned_and_observed_remainder(offline, tmp_path):
+    eng, j = _open(offline, tp2_r=3.0)
+    attach(eng, tmp_path)
+    eng.reconcile()
+    eng.reconcile()
+    rows = lines(tmp_path, "protection")
+    assert len(rows) == 1 and rows[0]["trade_id"] == j["cid"] and rows[0]["position_qty"] == "100"
+    assert set(rows[0]["open_tp"]) == {"t1", "t2"} and rows[0]["covering_stop_px"]
+    offline.inner.set_price(DOGE, _tp1_px(eng, j) + Decimal("0.00010"))
+    eng.reconcile()
+    eng.reconcile()
+    rows = lines(tmp_path, "protection")
+    remainder = [r for r in rows if r["event"] == "open_orders" and r["journal_tp1_done"]][-1]
+    assert remainder["position_qty"] == "50" and remainder["planned_tp"]["q2"] == "50"
+    assert set(remainder["open_tp"]) == {"t2"} and remainder["open_tp"]["t2"]["client_id"] == j["cid"] + "t2"
+    assert remainder["covering_stop_px"] == j["stop_px"]
+    assert any(r["event"] == "tp_lookup" and r["leg"] == "t1" and Decimal(r["executed_qty"]) == 50 for r in rows)
+
+
+def test_protection_log_retries_failed_observation_without_affecting_orders(offline, tmp_path, monkeypatch):
+    eng, j = _open(offline)
+    attach(eng, tmp_path)
+    original = eng.events.write
+    def unwritable(kind, row):
+        if kind == "protection":
+            raise OSError("unwritable")
+        return original(kind, row)
+    monkeypatch.setattr(eng.events, "write", unwritable)
+    eng.reconcile()
+    assert not lines(tmp_path, "protection") and offline.amt(DOGE) == 100
+    monkeypatch.setattr(eng.events, "write", original)
+    eng.reconcile()
+    row, = lines(tmp_path, "protection")
+    assert row["planned_tp"]["tp2"] is None and "t2" not in row["open_tp"]
+    assert Decimal(row["planned_tp"]["q2"]) == 50 and len(_stops(offline)) == 1 and len(_tps(offline)) == 1
+
+
+def test_manual_partial_exit_is_not_archived_as_bot_remainder(offline, tmp_path):
+    eng, _ = _open(offline)
+    attach(eng, tmp_path)
+    eng.reconcile()
+    offline.inner.market(DOGE, "SELL", Decimal(20), "manual-reduction", reduce_only=True)
+    eng.reconcile()
+    assert eng.in_manual(DOGE)
+    assert [r["position_qty"] for r in lines(tmp_path, "protection") if r["event"] == "open_orders"] == ["100"]
 
 
 def test_flat_cleanup_verified_before_new_entry_and_recovered_after_restart(offline, monkeypatch):
@@ -52,7 +100,7 @@ def test_live_tp2_with_no_remaining_journal_target_still_cancelled(offline, monk
     assert offline.amt(DOGE) == 100 and len(_stops(offline)) == 1
 
 
-def test_ambiguous_market_tp_does_not_close_second_half_on_stale_position(offline, monkeypatch):
+def test_ambiguous_market_tp_does_not_close_second_half_on_stale_position(offline, monkeypatch, tmp_path):
     eng, j = _open(offline, take_profit=False)
     offline.inner.set_price(DOGE, _tp1_px(eng, j) + Decimal("0.002"))
     original = offline.inner.positions
@@ -71,12 +119,15 @@ def test_ambiguous_market_tp_does_not_close_second_half_on_stale_position(offlin
     assert original(restored.cfg.symbols)[DOGE]["amt"] == 50
     assert not restored.st["pos"][DOGE]["tp1_done"]
     restored = _bundle_eng(offline, **TP)                      # durable MARKET id, still no second order
+    attach(restored, tmp_path)
     restored.reconcile()
     assert original(restored.cfg.symbols)[DOGE]["amt"] == 50
     monkeypatch.setattr(offline.inner, "positions", original)
     restored.reconcile()
     restored.reconcile()
     assert restored.st["pos"][DOGE]["tp1_done"] and restored.st["pos"][DOGE]["be_done"]
+    logged = [r for r in lines(tmp_path, "protection") if r["event"] == "tp_lookup" and r["order_path"] == "market"]
+    assert logged and logged[-1]["order_id"] == offline.inner.get_order(DOGE, logged[-1]["client_id"])["id"]
     message = status_text(restored)
     assert "TP1 체결 · 잔량 50" in message and "잔량 추적 손절" in message
 
@@ -230,8 +281,9 @@ def test_status_values_short_unrealized_pnl_in_its_closing_direction(offline):
     assert f"{DOGE} 숏 100" in message and "미실현 +0.1000" in message
 
 
-def test_expired_zero_fill_tp_child_restores_once_after_positive_proof(offline):
+def test_expired_zero_fill_tp_child_restores_once_after_positive_proof(offline, tmp_path):
     eng, j = _open(offline)
+    attach(eng, tmp_path)
     [order] = _tps(offline)
     offline.inner.algos.pop(order["id"])
     offline.inner._algo_end(order, "FINISHED")
@@ -243,6 +295,8 @@ def test_expired_zero_fill_tp_child_restores_once_after_positive_proof(offline):
     assert not _tps(offline)
     child["order_status"] = "EXPIRED"
     eng.reconcile()
+    assert any(r["event"] == "tp_lookup" and r["client_id"] == order["client_id"] and
+               r["child_status"] == "EXPIRED" and Decimal(r["executed_qty"]) == 0 for r in lines(tmp_path, "protection"))
     restarted = _bundle_eng(offline, **TP)
     restarted.reconcile()
     [new] = _tps(offline)

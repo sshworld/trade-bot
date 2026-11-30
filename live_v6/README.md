@@ -173,6 +173,19 @@ YYYY-MM-DD --trades-log /var/lib/live_v6-live/mainnet_trades.jsonl` prints the r
 the wallet change from `/fapi/v1/income` (all types except TRANSFER, shown apart), the gap, its timing part (fees / funding of
 trades open across midnight) and the unexplained residual (should be 0).
 
+### Protection order history
+
+`mainnet_protection.jsonl` shares the `trade_id` in `mainnet_trades.jsonl`.
+Each `open_orders` observation includes the signed exchange position quantity, the price of a stop
+covering that quantity, the journal's intended TP prices and quantities, and the bot TP orders visible
+in the exchange response. Compare the planned and observed TP2 after the quantity decreases.
+The position and order responses are sampled separately. An absent TP can also be in transition.
+When the engine looks up a TP, `tp_lookup` records the returned order status, child status when
+available, and executed quantity. The timestamp is the local observation time.
+The log captures changes and the first observation after restart. Orders opened and closed between
+reads may only appear in the fills ledger. An observation write failure is counted in the daily
+log and the next matching observation can be recorded.
+
 ## Websocket endpoints (network-specific, `stream.market_url` / `stream.user_url`)
 - Mainnet: legacy `fstream.binance.com/ws` and `/stream` were retired on 2026-04-23 → market data
   `wss://fstream.binance.com/market/stream?streams=…` (markPrice@1s, kline, aggTrade), user data
