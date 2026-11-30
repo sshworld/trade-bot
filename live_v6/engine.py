@@ -249,6 +249,7 @@ class V6Engine:
         self._r3_fail: dict[str, int] = {}                 # TA R3: flat coin → reconciles in a row with a failed bot cancel
         self._r3_alerted: set = set()                      # flat coins whose residual 🚨 is out (cleared by one ✅)
         self.protection_snapshot: dict = {}               # latest exchange observation, for the read-only /status
+        self._logged_protection: dict = {}                # last successful observation per symbol and kind in this process
         self._foreign_seen: set = set()                    # (sym, order id) of non-bot orders on a flat coin already 🚨'd
         self._flat_confirmed: set = set()                  # symbols whose position read in THIS process returned 0.
                                                            # empty after a restart until reconcile confirms again
@@ -1754,6 +1755,11 @@ class V6Engine:
                 continue
             try:
                 st = self.x("get_order", sym, market) if market else self.x("algo_order", sym, c)
+                if leg and st:
+                    self._log_protection(sym, j, leg, dict(event="tp_lookup", leg=leg, client_id=market or c,
+                        order_path="market" if market else "conditional", status=st.get("status"),
+                        child_status=st.get("order_status"), order_id=st.get("id") if market else st.get("order_id"),
+                        executed_qty=str(st["executed_qty"])))
                 if market and st and st.get("status") in self.STOP_GONE and st["executed_qty"] == 0:
                     j["tp_market_cids"].pop(leg)
                     self.save()
@@ -2707,16 +2713,27 @@ class V6Engine:
             self.bundle_decision(stage, minute=intent["T"] // 60000, cid=intent["bundle_cid"],
                                  sym=intent["sym"], side=intent.get("side", 1), order_group=intent["cid"], **fields)
 
-    def _emit(self, kind, build):
+    def _emit(self, kind, build) -> bool:
         """Build and append one log line. Any failure (unwritable path, disk full, writer bug, bad field) is caught here:
         journald error + daily `log_write_fail` count — trading code never sees it."""
         if self.events is None:
-            return
+            return False
         try:
             self.events.write(kind, build())
+            return True
         except Exception as e:  # noqa: BLE001  a log write must never block or delay trading
             log.error("%s log write failed (trading unaffected): %r", kind, e)
             self._day_count("log_write_fail")
+            return False
+
+    def _log_protection(self, sym, journal, key, observation, observed_ms=None):
+        if self.events is None:
+            return
+        previous = self._logged_protection.setdefault(sym, {})
+        row = dict(observation, trade_id=journal["cid"], coin=sym)
+        if previous.get(key) != row and self._emit("protection", lambda: dict(
+                row, observed_ms=self.now_ms() if observed_ms is None else observed_ms, code_commit=self.events.commit)):
+            previous[key] = row
 
     def _day_count(self, key):
         """Per-UTC-day counters for the daily line (meta.log_day, last 3 days); persisted by the next state save."""
@@ -3390,14 +3407,17 @@ class V6Engine:
             except ExchangeError as e:
                 incomplete.append(f"{sym} open_orders: {e}")
                 continue                                  # preserve orders here, still protect the other symbols
+            snap = None
             if j and amt != 0 and not self.in_manual(sym):
                 stop = self.find_stop(amt, orders)
                 identifiers = {self._tp_cid(j, leg): leg for leg in ("t1", "t2")}
-                legs = {identifiers[o["client_id"]]: {"qty": str(o.get("qty") or 0), "px": str(o["stop_price"])}
+                legs = {identifiers[o["client_id"]]: {"qty": str(o.get("qty") or 0), "px": str(o["stop_price"]),
+                                                       "client_id": o["client_id"]}
                         for o in orders if o["client_id"] in identifiers
                         and self._is_own_reducing(o) and o["type"] == "TAKE_PROFIT_MARKET" and o["side"] == self._cs(j)}
-                self.protection_snapshot[sym] = {"cid": j["cid"], "time": self.now_ms(), "qty": str(abs(amt)),
-                                                 "stop": str(stop["stop_price"]) if stop else None, "legs": legs}
+                snap = {"cid": j["cid"], "time": self.now_ms(), "qty": str(abs(amt)),
+                        "stop": str(stop["stop_price"]) if stop else None, "legs": legs}
+                self.protection_snapshot[sym] = snap
             if self.in_manual(sym):                             # manual mode: no bot order on this coin at all
                 self._manual_tick(sym, amt, orders)
                 continue
@@ -3453,6 +3473,7 @@ class V6Engine:
                     self.save()
                     self.notify(f"✅ 기록 없는 포지션 해소 — {sym} {u.get('amt')} 거래소에서 0 · 이 코인 신규 진입 재개", kind="recovery")
                 self.protection_snapshot.pop(sym, None)
+                self._logged_protection.pop(sym, None)
                 failed = self._clean_reducing(sym, orders)
                 foreign = []
                 for o in orders:
@@ -3514,6 +3535,12 @@ class V6Engine:
                     continue
                 j.pop("dec_n", None)
                 j.pop("dec_next_ms", None)
+            # A same-side manual reduction is only known after the foreign-fill check above.
+            # A different later position read cannot authenticate the size in the original open-order sample.
+            if snap and D(snap["qty"]) == abs(amt):
+                self._log_protection(sym, j, "snapshot", dict(event="open_orders", position_qty=str(amt),
+                    covering_stop_px=snap["stop"], open_tp=snap["legs"], planned_tp=j.get("tp") and dict(j["tp"]),
+                    journal_tp1_done=bool(j.get("tp1_done"))), snap["time"])
             if D(j["qty"]) != abs(amt):
                 mismatch.append(f"{sym} 수량 불일치 로컬 {j['qty']} / 거래소 {amt}")
                 j["qty"] = str(abs(amt))                       # exchange wins
