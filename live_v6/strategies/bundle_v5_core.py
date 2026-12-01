@@ -36,7 +36,10 @@ H_EXIT_V2_TERMS = {"name": H_EXIT_V2, "tp1_r": 1.0, "tp1_frac": .25, "tp2_r": 5.
 # (TP1 at 1R for 50 % cut R longs from +0.33R to +0.12R/trade). One far whole-qty TP at +15R keeps "no position without a TP".
 R_EXIT_V1 = "r_exit_v1"
 R_EXIT_V1_TERMS = {"name": R_EXIT_V1, "tp1_r": 15.0, "tp1_frac": 1.0, "tp2_r": None}
-EXIT_TERMS = {H_EXIT_V2: H_EXIT_V2_TERMS, R_EXIT_V1: R_EXIT_V1_TERMS}
+R_EXIT_V2 = "r_exit_v2"
+R_EXIT_V2_TERMS = {"name": R_EXIT_V2, "tp1_r": 2.0, "tp1_frac": 1.0, "tp2_r": None}
+R_EXIT_TERMS = {R_EXIT_V1: R_EXIT_V1_TERMS, R_EXIT_V2: R_EXIT_V2_TERMS}
+EXIT_TERMS = {H_EXIT_V2: H_EXIT_V2_TERMS, **R_EXIT_TERMS}
 SLOTS = 7
 RISK_MULT = float(os.getenv("LIVE_V6_BUNDLE_RISK_MULT", "6.0"))   # p116 L6 risk multiplier; env lowers it for a first live run
 if not (math.isfinite(RISK_MULT) and RISK_MULT > 0):   # nan / inf / <= 0 would only fail (or size nothing) at the first entry
@@ -339,8 +342,8 @@ class Book:
             s = self.slots[slot]
             if g == 3 and self.h_exit_policy == H_EXIT_V2:
                 s["h_exit"] = dict(H_EXIT_V2_TERMS)
-            elif g == 2 and sd > 0 and self.r_exit_policy == R_EXIT_V1:
-                s["h_exit"] = dict(R_EXIT_V1_TERMS)    # key kept generic: "the position's own exit recipe"
+            elif g == 2 and sd > 0 and self.r_exit_policy in R_EXIT_TERMS:
+                s["h_exit"] = dict(R_EXIT_TERMS[self.r_exit_policy])    # persist the selected terms at entry
             s.update(c=c, q=quantity, iq=quantity, ep=e, sl=st, dist=d, best=a[4] if g in (0, 1) else e)
             cost = quantity * e * .0005 * fee
             self.wallet -= cost

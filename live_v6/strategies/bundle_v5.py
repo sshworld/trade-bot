@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 from .base import DataNotReady, Strategy
 from . import bundle_v5_signals as SG
-from .bundle_v5_core import FIXED_RISK_MULT, GN, H_EXIT_V2, R_EXIT_V1, Book, Cand, fixed_fraction_weights
+from .bundle_v5_core import FIXED_RISK_MULT, GN, H_EXIT_V2, R_EXIT_TERMS, Book, Cand, fixed_fraction_weights
 
 log = logging.getLogger("live_v6.bundle_v5")
 KST = timezone(timedelta(hours=9))
@@ -54,14 +54,14 @@ class BundleConfig:
     #                                 None = legacy IV weights x LIVE_V6_BUNDLE_RISK_MULT
     margin: str = "sleeve"          # "pooled": no per-component margin budget, only the account's free margin
     h_exit_policy: str | None = None
-    r_exit_policy: str | None = None   # r_exit_v1: R longs keep the whole qty on the trail, one far TP (+15R)
+    r_exit_policy: str | None = None   # one whole-qty TP on new R longs: v1 +15R, v2 +2R
     r_long_only: bool = False          # R shorts skipped (r_short_off)
     r_notional_cap: float | None = None   # R notional ≤ cap × wallet (the r2_sizing grid used 2)
 
     def __post_init__(self):
         if self.h_exit_policy not in (None, H_EXIT_V2):
             raise ValueError(f"unknown LIVE_V6_BUNDLE_H_EXIT_POLICY: {self.h_exit_policy!r}")
-        if self.r_exit_policy not in (None, R_EXIT_V1):
+        if self.r_exit_policy is not None and self.r_exit_policy not in R_EXIT_TERMS:
             raise ValueError(f"unknown LIVE_V6_BUNDLE_R_EXIT_POLICY: {self.r_exit_policy!r}")
         if self.r_exit_policy and not self.r_long_only:
             raise ValueError("LIVE_V6_BUNDLE_R_EXIT_POLICY needs LIVE_V6_BUNDLE_R_LONG_ONLY=1 (the recipe is long only)")
@@ -75,7 +75,7 @@ def sizing_from_env(env=None) -> dict:
       LIVE_V6_BUNDLE_RISK_PCT="M:2,D:0,R:0,H:9"   % of the wallet risked per trade, all four required, 0 = component off
       LIVE_V6_BUNDLE_MARGIN=pooled|sleeve          default sleeve (legacy); pooled only together with RISK_PCT
       LIVE_V6_BUNDLE_H_EXIT_POLICY=h_exit_v2       optional exit recipe for newly opened H longs
-      LIVE_V6_BUNDLE_R_EXIT_POLICY=r_exit_v1       optional exit recipe for newly opened R longs (needs R_LONG_ONLY=1)
+      LIVE_V6_BUNDLE_R_EXIT_POLICY=r_exit_v1|r_exit_v2   optional exit recipe for newly opened R longs (needs R_LONG_ONLY=1)
       LIVE_V6_BUNDLE_R_LONG_ONLY=1|0               skip R shorts
       LIVE_V6_BUNDLE_R_NOTIONAL_CAP=2              R notional at most this multiple of the wallet
 

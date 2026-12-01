@@ -1149,8 +1149,8 @@ class V6Engine:
                bundle_cid=None) -> bool:
         plan = fixed.get("h_exit") if fixed else None
         if plan is not None:
-            from .strategies.bundle_v5_core import H_EXIT_V2_TERMS, R_EXIT_V1_TERMS
-            comp = "H" if plan == H_EXIT_V2_TERMS else "R" if plan == R_EXIT_V1_TERMS else None
+            from .strategies.bundle_v5_core import H_EXIT_V2_TERMS, R_EXIT_TERMS
+            comp = "H" if plan == H_EXIT_V2_TERMS else "R" if plan in R_EXIT_TERMS.values() else None
             if comp is None or side != 1 or not (bundle_cid or "").startswith(f"{comp}-{sym}-"):
                 self.skip(sym, "h_exit_scope", "exit policy requires a recognized recipe and a new H/R long")
                 return False
@@ -3258,7 +3258,7 @@ class V6Engine:
                 ext = [f for f in fills if str(f.get("order_id")) not in own and str(f.get("order_id")) != eid
                        and int(f.get("time") or 0) >= t0]
                 if ext and self._tp1_lag(j, Decimal(0), ext):
-                    # whole-qty TP1 (R r_exit_v1, unsplit H) filled but its status still lags (Codex 2026-11-25):
+                    # A whole-qty TP1 filled but its status still lags:
                     # keep the journal open and read again; once the TP shows its fill it is booked as take_profit
                     j["close_held"] = True
                     j.setdefault("close_reason", reason)
