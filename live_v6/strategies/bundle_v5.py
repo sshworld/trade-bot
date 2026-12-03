@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 from .base import DataNotReady, Strategy
 from . import bundle_v5_signals as SG
-from .bundle_v5_core import FIXED_RISK_MULT, GN, H_EXIT_V2, R_EXIT_TERMS, Book, Cand, fixed_fraction_weights
+from .bundle_v5_core import FIXED_RISK_MULT, GN, H_EXIT_V2, M_EXIT_TERMS, R_EXIT_TERMS, Book, Cand, fixed_fraction_weights
 
 log = logging.getLogger("live_v6.bundle_v5")
 KST = timezone(timedelta(hours=9))
@@ -57,6 +57,8 @@ class BundleConfig:
     r_exit_policy: str | None = None   # one whole-qty TP on new R longs: v1 +15R, v2 +2R
     r_long_only: bool = False          # R shorts skipped (r_short_off)
     r_notional_cap: float | None = None   # R notional ≤ cap × wallet (the r2_sizing grid used 2)
+    m_short_only: bool = False         # M longs skipped (m_long_off)
+    m_exit_policy: str | None = None   # one far whole-qty TP (+15R) on new M shorts instead of the +1R half
 
     def __post_init__(self):
         if self.h_exit_policy not in (None, H_EXIT_V2):
@@ -65,6 +67,12 @@ class BundleConfig:
             raise ValueError(f"unknown LIVE_V6_BUNDLE_R_EXIT_POLICY: {self.r_exit_policy!r}")
         if self.r_exit_policy and not self.r_long_only:
             raise ValueError("LIVE_V6_BUNDLE_R_EXIT_POLICY needs LIVE_V6_BUNDLE_R_LONG_ONLY=1 (the recipe is long only)")
+        if self.m_exit_policy is not None and self.m_exit_policy not in M_EXIT_TERMS:
+            raise ValueError(f"unknown LIVE_V6_BUNDLE_M_EXIT_POLICY: {self.m_exit_policy!r}")
+        if self.m_exit_policy and not self.m_short_only:
+            raise ValueError("LIVE_V6_BUNDLE_M_EXIT_POLICY needs LIVE_V6_BUNDLE_M_SHORT_ONLY=1 (the recipe is short only)")
+        if self.m_exit_policy and self.risk_pct is not None and not self.risk_pct[0] > 0:
+            raise ValueError("LIVE_V6_BUNDLE_M_EXIT_POLICY needs M > 0 in LIVE_V6_BUNDLE_RISK_PCT (M is off)")
         if self.r_notional_cap is not None and not 0 < self.r_notional_cap <= 5:
             raise ValueError(f"LIVE_V6_BUNDLE_R_NOTIONAL_CAP must be in (0, 5]: {self.r_notional_cap!r}")
 
@@ -78,6 +86,8 @@ def sizing_from_env(env=None) -> dict:
       LIVE_V6_BUNDLE_R_EXIT_POLICY=r_exit_v1|r_exit_v2   optional exit recipe for newly opened R longs (needs R_LONG_ONLY=1)
       LIVE_V6_BUNDLE_R_LONG_ONLY=1|0               skip R shorts
       LIVE_V6_BUNDLE_R_NOTIONAL_CAP=2              R notional at most this multiple of the wallet
+      LIVE_V6_BUNDLE_M_SHORT_ONLY=1|0              skip M longs
+      LIVE_V6_BUNDLE_M_EXIT_POLICY=m_exit_v1       optional exit recipe for newly opened M shorts (needs M_SHORT_ONLY=1, M > 0)
 
     Anything malformed refuses to start - a variable that is set but empty included: a sizing the operator did not
     write down must never be picked silently.
@@ -92,11 +102,14 @@ def sizing_from_env(env=None) -> dict:
         out["h_exit_policy"] = env["LIVE_V6_BUNDLE_H_EXIT_POLICY"]
     if "LIVE_V6_BUNDLE_R_EXIT_POLICY" in env:
         out["r_exit_policy"] = env["LIVE_V6_BUNDLE_R_EXIT_POLICY"]
-    if "LIVE_V6_BUNDLE_R_LONG_ONLY" in env:
-        v = env["LIVE_V6_BUNDLE_R_LONG_ONLY"].strip()
-        if v not in ("0", "1"):
-            raise ValueError(f"LIVE_V6_BUNDLE_R_LONG_ONLY must be 0 or 1: {v!r}")
-        out["r_long_only"] = v == "1"
+    if "LIVE_V6_BUNDLE_M_EXIT_POLICY" in env:
+        out["m_exit_policy"] = env["LIVE_V6_BUNDLE_M_EXIT_POLICY"]
+    for name, key in (("LIVE_V6_BUNDLE_R_LONG_ONLY", "r_long_only"), ("LIVE_V6_BUNDLE_M_SHORT_ONLY", "m_short_only")):
+        if name in env:
+            v = env[name].strip()
+            if v not in ("0", "1"):
+                raise ValueError(f"{name} must be 0 or 1: {v!r}")
+            out[key] = v == "1"
     if "LIVE_V6_BUNDLE_R_NOTIONAL_CAP" in env:
         try:
             out["r_notional_cap"] = float(env["LIVE_V6_BUNDLE_R_NOTIONAL_CAP"])
@@ -168,6 +181,7 @@ class BundleDriver:
         self._book_kw = dict(margin=self.cfg.margin, h_exit_policy=self.cfg.h_exit_policy,
                              r_exit_policy=self.cfg.r_exit_policy, r_long_only=self.cfg.r_long_only,
                              r_notional_cap=self.cfg.r_notional_cap,
+                             m_short_only=self.cfg.m_short_only, m_exit_policy=self.cfg.m_exit_policy,
                              exchange_exits=isinstance(port, EnginePort),
                              risk_mult=FIXED_RISK_MULT if self.cfg.risk_pct is not None else None)
         self._regime_fn = regime                       # replay may inject; default: V5 from BTC daily closes
@@ -203,6 +217,9 @@ class BundleDriver:
             self.sizing += (f" · R {'롱만' if self.cfg.r_long_only else '양방향'}"
                             + (f" 명목≤{self.cfg.r_notional_cap:g}배" if self.cfg.r_notional_cap is not None else "")
                             + (f" 청산 {self.cfg.r_exit_policy}" if self.cfg.r_exit_policy else ""))
+        if self.cfg.m_short_only or self.cfg.m_exit_policy:
+            self.sizing += (f" · M {'숏만' if self.cfg.m_short_only else '양방향'}"
+                            + (f" 청산 {self.cfg.m_exit_policy}" if self.cfg.m_exit_policy else ""))
         self.sizing_was = st.get("sizing")             # None: a state from before this field
         log.info("bundle sizing: %s%s", self.sizing,
                  " (LIVE_V6_BUNDLE_RISK_MULT is set but not applied in this mode)"
@@ -348,6 +365,10 @@ class BundleDriver:
         for t, kind, eid in (self._macro_at.get(i, []) if w[0] > 0 else []):
             for sym in SG.M_SYMS:
                 full = {k: self.m.bar(sym, k, k == i) for k in range(t, i + 1)}
+                if self.cfg.atomic and full.get(i) is None:
+                    # as R below (live 2026-11-30): the forming bar of minute i not published yet is "not yet", not the
+                    # research gap - roll the minute back and retry instead of dropping the release as invalid_minutes.
+                    raise DataNotReady(f"{sym} forming 1m bar {kst(i)}")
                 bars = {k: v for k, v in full.items() if v is not None and v.get("ok", True)}   # research `valid`
                 marks = {k: (self.m.mark(sym, k) or full.get(k)) for k in range(t, i)}   # astra: missing mark = contract
                 f = self.m.filters(sym)
