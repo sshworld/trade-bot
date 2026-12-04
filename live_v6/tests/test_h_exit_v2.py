@@ -60,7 +60,7 @@ def test_live_release_profile_applies_to_new_h_orders(monkeypatch):
         monkeypatch.setenv(key, value)
     strategy = BundleV5(market=Market())
     strategy.on_start(SimpleNamespace())
-    assert strategy.cfg.risk_pct == (2, 0, 0, 22)
+    assert strategy.cfg.risk_pct == (2, 0, 8, 22)
     assert (strategy.cfg.b_risk_pct, strategy.cfg.b_notional_cap, strategy.cfg.b_exit_policy) == (2, 1, "b_exit_v1")
     b = strategy.drv.book
     assert b.margin == "pooled" and b.exchange_exits
