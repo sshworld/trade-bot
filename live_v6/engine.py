@@ -1149,10 +1149,11 @@ class V6Engine:
                bundle_cid=None) -> bool:
         plan = fixed.get("h_exit") if fixed else None
         if plan is not None:
-            from .strategies.bundle_v5_core import H_EXIT_V2_TERMS, R_EXIT_TERMS
-            comp = "H" if plan == H_EXIT_V2_TERMS else "R" if plan in R_EXIT_TERMS.values() else None
-            if comp is None or side != 1 or not (bundle_cid or "").startswith(f"{comp}-{sym}-"):
-                self.skip(sym, "h_exit_scope", "exit policy requires a recognized recipe and a new H/R long")
+            from .strategies.bundle_v5_core import H_EXIT_V2_TERMS, M_EXIT_TERMS, R_EXIT_TERMS
+            comp = ("H" if plan == H_EXIT_V2_TERMS else "R" if plan in R_EXIT_TERMS.values()
+                    else "M" if plan in M_EXIT_TERMS.values() else None)
+            if comp is None or side != (-1 if comp == "M" else 1) or not (bundle_cid or "").startswith(f"{comp}-{sym}-"):
+                self.skip(sym, "h_exit_scope", "exit policy requires a recognized recipe and a new H/R long or M short")
                 return False
         if side < 0 and not self.cfg.enable_short:
             self.skip(sym, "short_disabled", "short entries are off (enable_short=False)")
@@ -1397,7 +1398,7 @@ class V6Engine:
         sp = intent.get("signal_px")
         if not sp:
             return
-        bp = float((D(j["entry_px"]) / D(sp) - 1) * 10000)
+        bp = float((D(j["entry_px"]) / D(sp) - 1) * 10000) * (1 if int(j.get("side", 1)) > 0 else -1)   # worse = positive
         j["slip_bp"] = round(bp, 2)
         sl = self.meta.setdefault("slip_bp", [])
         if len(sl) < self.cfg.slip_review_n:
@@ -1564,8 +1565,11 @@ class V6Engine:
             q1 = qty if self.cfg.tp_whole_if_unsplit else Decimal(0)
         q2 = qty - q1
         tp2_r = plan.get("tp2_r", self.cfg.tp2_r)
-        return (rules.price(e + s * r * D(str(plan.get("tp1_r", self.cfg.tp1_r))), rnd), q1,
-                rules.price(e + s * r * D(str(tp2_r)), rnd) if tp2_r and q2 > 0 else None, q2)
+
+        def level(k):                                             # a short's far target is never under one tick
+            px = rules.price(e + s * r * D(str(k)), rnd)
+            return max(px, rules.tick_size) if s < 0 else px
+        return (level(plan.get("tp1_r", self.cfg.tp1_r)), q1, level(tp2_r) if tp2_r and q2 > 0 else None, q2)
 
     @staticmethod
     def _tp_cid(j, leg, revision=None):
@@ -1634,7 +1638,7 @@ class V6Engine:
         except ExchangeError as e:
             log.error("%s whole TP1 status unreadable (%s) → reason from the exit legs", sym, e)
             return
-        if st and st["executed_qty"] > 0:
+        if st and st["executed_qty"] >= D(tp.get("q1") or "0") > 0:   # a partly filled TP is not "TP1 done" (no BE arm)
             j.update(exit_fill="take_profit", tp1_done=True)
             self.save()
 

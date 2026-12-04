@@ -39,7 +39,12 @@ R_EXIT_V1_TERMS = {"name": R_EXIT_V1, "tp1_r": 15.0, "tp1_frac": 1.0, "tp2_r": N
 R_EXIT_V2 = "r_exit_v2"
 R_EXIT_V2_TERMS = {"name": R_EXIT_V2, "tp1_r": 2.0, "tp1_frac": 1.0, "tp2_r": None}
 R_EXIT_TERMS = {R_EXIT_V1: R_EXIT_V1_TERMS, R_EXIT_V2: R_EXIT_V2_TERMS}
-EXIT_TERMS = {H_EXIT_V2: H_EXIT_V2_TERMS, **R_EXIT_TERMS}
+# M shorts (2026-12-03, short_retro/select/m-short-only): the +1R half TP with its breakeven move erased the edge of the
+# macro shorts; the whole qty stays on the 3 ATR trail / 72 h exit. One far whole-qty TP keeps "no position without a TP".
+M_EXIT_V1 = "m_exit_v1"
+M_EXIT_V1_TERMS = {"name": M_EXIT_V1, "tp1_r": 15.0, "tp1_frac": 1.0, "tp2_r": None}
+M_EXIT_TERMS = {M_EXIT_V1: M_EXIT_V1_TERMS}
+EXIT_TERMS = {H_EXIT_V2: H_EXIT_V2_TERMS, **R_EXIT_TERMS, **M_EXIT_TERMS}
 SLOTS = 7
 RISK_MULT = float(os.getenv("LIVE_V6_BUNDLE_RISK_MULT", "6.0"))   # p116 L6 risk multiplier; env lowers it for a first live run
 if not (math.isfinite(RISK_MULT) and RISK_MULT > 0):   # nan / inf / <= 0 would only fail (or size nothing) at the first entry
@@ -109,7 +114,7 @@ class Book:
 
     def __init__(self, fee=1.0, capital=106.0, weights=None, regime=None, state=None, end=None,
                  margin="sleeve", risk_mult=None, h_exit_policy=None, exchange_exits=False,
-                 r_exit_policy=None, r_long_only=False, r_notional_cap=None):
+                 r_exit_policy=None, r_long_only=False, r_notional_cap=None, m_short_only=False, m_exit_policy=None):
         self.fee = float(fee)
         self.weights = weights            # i → (wM, wD, wR, wH)
         self.regime = regime              # i → V5 score (−5 … +5)
@@ -121,6 +126,8 @@ class Book:
         self.r_exit_policy = r_exit_policy
         self.r_long_only = bool(r_long_only)       # R shorts lost in every replay window (p179 E3: −0.15R/−0.44R)
         self.r_notional_cap = None if r_notional_cap is None else float(r_notional_cap)   # × wallet, R only
+        self.m_short_only = bool(m_short_only)     # M longs were negative in the one-wallet replay (54 trades, −0.088R)
+        self.m_exit_policy = m_exit_policy
         self.exchange_exits = exchange_exits
         self.risk_mult = RISK_MULT if risk_mult is None else float(risk_mult)
         if state:
@@ -147,7 +154,7 @@ class Book:
     def state(self) -> dict:
         d = {k: v for k, v in self.__dict__.items()
              if k not in ("weights", "regime", "fee", "end", "margin", "risk_mult", "h_exit_policy", "exchange_exits",
-                          "r_exit_policy", "r_long_only", "r_notional_cap")}
+                          "r_exit_policy", "r_long_only", "r_notional_cap", "m_short_only", "m_exit_policy")}
         d["slots"] = [dict(s, c=s["c"].to_dict() if s["c"] is not None else None) for s in self.slots]
         return d
 
@@ -231,6 +238,10 @@ class Book:
             if g == 2 and sd < 0 and self.r_long_only:
                 self._skip(g, "r_short_off")
                 acts.append(dict(type="skip", i=i, cand=c, reason="r_short_off"))
+                continue
+            if g == 0 and sd > 0 and self.m_short_only:
+                self._skip(g, "m_long_off")
+                acts.append(dict(type="skip", i=i, cand=c, reason="m_long_off"))
                 continue
             if self.halt or self.until >= 0:
                 self._skip(g, "halt")
@@ -344,6 +355,8 @@ class Book:
                 s["h_exit"] = dict(H_EXIT_V2_TERMS)
             elif g == 2 and sd > 0 and self.r_exit_policy in R_EXIT_TERMS:
                 s["h_exit"] = dict(R_EXIT_TERMS[self.r_exit_policy])    # persist the selected terms at entry
+            elif g == 0 and sd < 0 and self.m_exit_policy in M_EXIT_TERMS:
+                s["h_exit"] = dict(M_EXIT_TERMS[self.m_exit_policy])
             s.update(c=c, q=quantity, iq=quantity, ep=e, sl=st, dist=d, best=a[4] if g in (0, 1) else e)
             cost = quantity * e * .0005 * fee
             self.wallet -= cost
@@ -379,6 +392,8 @@ class Book:
         from the next minute, just like the completed-bar strategy trail.
         """
         c = slot["c"]
+        if c.sd < 0:
+            return self._paper_short_tps(slot, bar, i, acts)
         plan = slot["h_exit"]
         entry, original = slot["ep"], slot["iq"]
         q1 = _floor(original * plan["tp1_frac"] / c.step + 1e-9) * c.step
@@ -406,6 +421,39 @@ class Book:
                 return target
             be = _ceil(entry * 1.0005 / .9995 * 1.0015 / c.tick - 1e-9) * c.tick
             slot["sl"] = max(slot["sl"], be)
+        return None
+
+    def _paper_short_tps(self, slot, bar, i, acts):
+        """_paper_h_tps mirrored for a short: target below the entry (never closer than k·R, never under one tick),
+        reached by the contract low, bought back 2 bp worse. A partial leg pulls the stop down to the fee breakeven."""
+        c = slot["c"]
+        plan = slot["h_exit"]
+        entry, original = slot["ep"], slot["iq"]
+        q1 = _floor(original * plan["tp1_frac"] / c.step + 1e-9) * c.step
+        if q1 < c.minq - c.step * 1e-8 or original - q1 < c.minq - c.step * 1e-8:
+            q1 = original
+        for leg, multiple, planned_qty in (("tp1", plan["tp1_r"], q1), ("tp2", plan["tp2_r"], original - q1)):
+            if not multiple or slot.get(leg + "_done") or planned_qty <= 0:
+                continue
+            target = max(_floor((entry - slot["dist"] * multiple) / c.tick + 1e-9) * c.tick, c.tick)
+            if bar[2] > target + 1e-6 * c.tick:
+                break
+            qty = min(planned_qty, slot["q"])
+            fill = target * (1 + .0002)
+            fee = qty * fill * .0005 * self.fee
+            cash = qty * (entry - fill) - fee
+            self.wallet += cash
+            slot["pnl"] += cash
+            slot["fees"] += fee
+            slot["q"] -= qty
+            slot[leg + "_done"] = True
+            if slot["q"] <= c.step * 1e-8:
+                slot["q"] = 0.
+            acts.append(dict(type="partial_tp", i=i, cand=c, leg=leg, qty=qty, price=fill, remaining=slot["q"]))
+            if not slot["q"]:
+                return target
+            be = _floor(entry * .9995 / 1.0005 * .9985 / c.tick + 1e-9) * c.tick
+            slot["sl"] = min(slot["sl"], be)
         return None
 
     # ── second half of minute i: stop / time exits, trailing on the completed bar, mark-close equity ──
