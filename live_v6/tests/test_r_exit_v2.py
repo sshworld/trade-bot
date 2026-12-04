@@ -32,11 +32,10 @@ def test_release_profile_selects_full_2r_only_for_new_r_longs(monkeypatch):
         BundleConfig(**sizing_from_env({"LIVE_V6_BUNDLE_R_EXIT_POLICY": R_EXIT_V2}))
     before, = _enter(rbook(), [c])
     after, = _enter(rbook(policy=R_EXIT_V2), [c])
-    assert new["type"] == "skip"                                    # release profile since 2026-12-04: R is off (R:0)
-    assert after["h_exit"] == R_EXIT_V2_TERMS
+    assert new["h_exit"] == after["h_exit"] == R_EXIT_V2_TERMS
     assert all(before[k] == after[k] for k in ("entry", "stop", "dist", "lev", "qty"))
     port = EnginePort()
-    port.handle([after], c.i, SimpleNamespace(notes=[]))
+    port.handle([new], c.i, SimpleNamespace(notes=[]))
     intent, = port.take()
     assert intent["fixed"]["h_exit"] == R_EXIT_V2_TERMS
 
