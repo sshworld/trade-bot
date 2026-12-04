@@ -1,4 +1,4 @@
-"""Raw-signal generators of the bundle (M / D / R / H), the V5 regime vote and the fixed IV weights — pure Python.
+"""Raw-signal generators of the bundle (M / D / R / H, and the B breakdown short), the V5 regime vote and the fixed IV weights — pure Python.
 
 Every rule is transcribed from the research code (read-only, lab/…); line references in each docstring. They only
 produce RAW signals (research `rows` of p179 prepare.py): account filters (slots, owner halts, sizing, risk cap) are
@@ -486,9 +486,100 @@ def d_candidate(sym, tm, bars, marks, prev_funding, lifecycle, tick, code):
                 info=dict(code=code, atr=at)), ""
 
 
+# ───────────────────────── B: gated 72 h-low breakdown short ─────────────────────────
+# research/tradebot/short_retro/breakdown_design (bd.py entry B "confirm", gate G1 of gcommon.hour_frame; PLAN.md 0, 2).
+B_SYMS = ("BTCUSDT", "ETHUSDT")
+B_NLOW = 72          # break line = lowest low of the last 72 completed 1h bars
+B_STOP_ATR = 1.0     # initial stop = break line + 1 × 1h Wilder ATR14
+B_HOLD_MIN = 4320    # 72 h limit
+B_COOL_MIN = 720     # no new arming for 12 h after a close on the symbol
+B_SMA_DAYS = 50
+B_EMA_SPAN = 50
+B_EMA_WARM = 100     # hour_frame: the first 100 4h bars never open the gate (EMA warm-up)
+
+
+def b_contiguous(bars, step):
+    """Bars (dicts with open minute t) are one unbroken run of `step`-minute bars."""
+    return all(b["t"] - a["t"] == step for a, b in zip(bars, bars[1:]))
+
+
+def b_tail(bars, step):
+    """The unbroken run of `step`-minute bars that ends with the last bar (all of `bars` when nothing is missing)."""
+    k = len(bars) - 1
+    while k > 0 and bars[k]["t"] - bars[k - 1]["t"] == step:
+        k -= 1
+    return bars[max(k, 0):]
+
+
+B_NEED = {1440: B_SMA_DAYS, 240: B_EMA_WARM + 1, 60: B_NLOW}   # bars a gate / the line needs (the research warm-up)
+
+
+def b_gate_daily(btc_closes):
+    """BTCUSDT daily closes up to the last completed day: close < simple mean of the last 50 (itself included)."""
+    return len(btc_closes) >= B_SMA_DAYS and btc_closes[-1] < sum(btc_closes[-B_SMA_DAYS:]) / B_SMA_DAYS
+
+
+def b_gate_4h(h4):
+    """The symbol's completed 4h bars: last close < EMA50 (pandas ewm span 50, adjust=False) of the closes."""
+    return len(h4) > B_EMA_WARM and h4[-1]["c"] < ewm_mean([b["c"] for b in h4], 2 / (B_EMA_SPAN + 1))[-1]
+
+
+def b_line(h1):
+    """Completed 1h bars, the last one closing at the hour boundary T → dict(armed, why, level, atr).
+    level = min low of the last 72 bars (the hour still forming is not in it), atr = Wilder ATR14 of h1;
+    armed = close of the bar at T > level (strictly: an hour that closed on the line is not armed)."""
+    out = dict(armed=False, why="", level=NAN, atr=NAN)
+    if len(h1) < B_NLOW:
+        return dict(out, why="short_history")
+    level = min(b["l"] for b in h1[-B_NLOW:])
+    atr = wilder_atr(h1)[-1]
+    out.update(level=level, atr=atr)
+    if not (math.isfinite(level) and math.isfinite(atr) and atr > 0):
+        return dict(out, why="missing_atr")
+    if not h1[-1]["c"] > level:
+        return dict(out, why="closed_on_line")
+    return dict(out, armed=True)
+
+
+def b_arm(h1, btc_closes, h4):
+    """Hourly arming at the hour boundary T (gcommon.hour_frame + bd.raw_trades): gate G1 = b_gate_daily AND b_gate_4h
+    (daily / 4h bars completed at or before T), then b_line."""
+    if not b_gate_daily(btc_closes):
+        return dict(armed=False, why="gate_btc_daily", level=NAN, atr=NAN)
+    if not b_gate_4h(h4):
+        return dict(armed=False, why="gate_4h", level=NAN, atr=NAN)
+    return b_line(h1)
+
+
+def b_first_break(closes, level):
+    """closes: [(minute, close)] of the armed hour's completed 1m bars, ascending. The minute of the first close
+    strictly below the line, or None. Only that minute confirms (bd.py takes hit[0] and then leaves the hour)."""
+    for k, c in closes:
+        if c < level:
+            return k
+    return None
+
+
+def b_candidate(sym, i, arm, ref, open_i, tick):
+    """The 1m bar i−1 closed at `ref` < line (the first such close of the armed hour) → market short at the open of
+    minute i, 2 bp worse; stop = line + 1 ATR, tick away from the position. bd.py: an open at or above the stop is
+    not entered. L 20 (research margin assumption); hold 4320 min. The Book sizes it on `ref` (info)."""
+    stop0 = arm["level"] + B_STOP_ATR * arm["atr"]
+    if not open_i == open_i:
+        return None, "invalid_minutes"
+    if open_i >= stop0:
+        return None, "open_above_stop"
+    e = open_i * (1 - .0002)
+    sl = tick_round(stop0, tick, True)
+    if not (ref < sl and e < sl):
+        return None, "bad_stop"
+    return dict(g=4, sym=sym, i=i, sd=-1.0, e=e, sl=sl, tp=0., L=20., last=i + B_HOLD_MIN,
+                info=dict(level=arm["level"], atr=arm["atr"], ref=ref)), ""
+
+
 def research_order(cands):
-    """p179: rows.sort(key=(i, g, S index for M/R else symbol))."""
-    return sorted(cands, key=lambda x: (x["i"], x["g"], S.index(x["sym"]) if x["g"] in (0, 2) else 0,
+    """p179: rows.sort(key=(i, g, S index for M/R else symbol)). B (g = 4, not in p179) comes last, in S order."""
+    return sorted(cands, key=lambda x: (x["i"], x["g"], S.index(x["sym"]) if x["g"] in (0, 2, 4) else 0,
                                         x["sym"] if x["g"] in (1, 3) else ""))
 
 

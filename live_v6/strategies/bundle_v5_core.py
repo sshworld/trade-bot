@@ -8,10 +8,13 @@ The arithmetic below is a line-by-line transcription (same operation order → s
 
 Components (g): 0 M macro (BTC/ETH, 72 h), 1 D delist short (24 h / settlement − 30 min), 2 R 4h-range retest (48 h),
 3 H 52-week-high breakout (7 d). Slots: at most 7 positions; per component M 2 / D 1 / R 2 / H 1; one per symbol.
+4 B 72 h-low breakdown short (BTC/ETH, 72 h, at most 2) is NOT part of the research engine: it is added from
+research/tradebot/short_retro/breakdown_design (bd.py entry B, gate G1) and is off unless Book.b_risk_pct > 0. With it
+off no line below computes anything different.
 
 Per-minute data row `a` of a candidate (12 floats, the research tape layout):
   a[0..3] contract open/high/low/close   a[4..7] mark open/high/low/close   a[8] funding rate stamped in this minute
-  a[9] component ATR (M 1h Wilder, D 1m SMA14, R 4h Wilder, H 1d Wilder)
+  a[9] component ATR (M 1h Wilder, D 1m SMA14, R 4h Wilder, H 1d Wilder; B 1h Wilder of the hour closing with this minute)
   a[10] D: quote volume of the previous minute   a[11] D entry minute: max mark high of the 20 minutes before
 
 The research loop does, per minute i: funding of held positions (mark open) → owner guards → entries (minute-open
@@ -29,7 +32,7 @@ import os
 from dataclasses import dataclass, field
 
 KST_DAY_OFFSET = 900            # 00:00 KST = 15:00 UTC = minute 900 of the UTC day
-GN = ("M", "D", "R", "H")
+GN = ("M", "D", "R", "H", "B")   # B (g = 4) is the breakdown short sleeve: no IV weight, sized by Book.b_risk_pct
 H_EXIT_V2 = "h_exit_v2"
 H_EXIT_V2_TERMS = {"name": H_EXIT_V2, "tp1_r": 1.0, "tp1_frac": .25, "tp2_r": 5.0}
 # R longs (2026-11-25, push_1pct/r2_sizing): p179 E3 keeps the whole qty on the 2.5 ATR trail - its edge is the >5R tail
@@ -44,7 +47,12 @@ R_EXIT_TERMS = {R_EXIT_V1: R_EXIT_V1_TERMS, R_EXIT_V2: R_EXIT_V2_TERMS}
 M_EXIT_V1 = "m_exit_v1"
 M_EXIT_V1_TERMS = {"name": M_EXIT_V1, "tp1_r": 15.0, "tp1_frac": 1.0, "tp2_r": None}
 M_EXIT_TERMS = {M_EXIT_V1: M_EXIT_V1_TERMS}
-EXIT_TERMS = {H_EXIT_V2: H_EXIT_V2_TERMS, **R_EXIT_TERMS, **M_EXIT_TERMS}
+# B shorts (2026-12-04, short_retro/breakdown_design entry B / gate G1): no fixed-price target - the 3 ATR trail and
+# the 72 h limit are the exits. One far whole-qty TP keeps "no position without a TP" (as m_exit_v1).
+B_EXIT_V1 = "b_exit_v1"
+B_EXIT_V1_TERMS = {"name": B_EXIT_V1, "tp1_r": 15.0, "tp1_frac": 1.0, "tp2_r": None}
+B_EXIT_TERMS = {B_EXIT_V1: B_EXIT_V1_TERMS}
+EXIT_TERMS = {H_EXIT_V2: H_EXIT_V2_TERMS, **R_EXIT_TERMS, **M_EXIT_TERMS, **B_EXIT_TERMS}
 SLOTS = 7
 RISK_MULT = float(os.getenv("LIVE_V6_BUNDLE_RISK_MULT", "6.0"))   # p116 L6 risk multiplier; env lowers it for a first live run
 if not (math.isfinite(RISK_MULT) and RISK_MULT > 0):   # nan / inf / <= 0 would only fail (or size nothing) at the first entry
@@ -63,7 +71,7 @@ def fixed_fraction_weights(risk_pct) -> tuple:
         raise ValueError(f"risk_pct must be four finite numbers >= 0 (M, D, R, H): {risk_pct!r}")
     return tuple((x / 100) / (b * FIXED_RISK_MULT) for x, b in zip(r, BASE_RISK))
 EXIT_REASON = {1: "stop", 2: "take_profit", 3: "time", 4: "period_end"}
-HOLD_MIN = {0: 4320, 2: 2880, 3: 10080}   # D: until meta `last` (24 h or settlement − 30 min)
+HOLD_MIN = {0: 4320, 2: 2880, 3: 10080, 4: 4320}   # D: until meta `last` (24 h or settlement − 30 min)
 
 
 def _floor(x):
@@ -114,7 +122,8 @@ class Book:
 
     def __init__(self, fee=1.0, capital=106.0, weights=None, regime=None, state=None, end=None,
                  margin="sleeve", risk_mult=None, h_exit_policy=None, exchange_exits=False,
-                 r_exit_policy=None, r_long_only=False, r_notional_cap=None, m_short_only=False, m_exit_policy=None):
+                 r_exit_policy=None, r_long_only=False, r_notional_cap=None, m_short_only=False, m_exit_policy=None,
+                 b_risk_pct=0.0, b_notional_cap=None, b_exit_policy=None):
         self.fee = float(fee)
         self.weights = weights            # i → (wM, wD, wR, wH)
         self.regime = regime              # i → V5 score (−5 … +5)
@@ -128,6 +137,9 @@ class Book:
         self.r_notional_cap = None if r_notional_cap is None else float(r_notional_cap)   # × wallet, R only
         self.m_short_only = bool(m_short_only)     # M longs were negative in the one-wallet replay (54 trades, −0.088R)
         self.m_exit_policy = m_exit_policy
+        self.b_risk_pct = float(b_risk_pct)        # % of the wallet a B short risks to its planned stop; 0 = B off
+        self.b_notional_cap = None if b_notional_cap is None else float(b_notional_cap)   # × wallet, per symbol
+        self.b_exit_policy = b_exit_policy
         self.exchange_exits = exchange_exits
         self.risk_mult = RISK_MULT if risk_mult is None else float(risk_mult)
         if state:
@@ -154,7 +166,8 @@ class Book:
     def state(self) -> dict:
         d = {k: v for k, v in self.__dict__.items()
              if k not in ("weights", "regime", "fee", "end", "margin", "risk_mult", "h_exit_policy", "exchange_exits",
-                          "r_exit_policy", "r_long_only", "r_notional_cap", "m_short_only", "m_exit_policy")}
+                          "r_exit_policy", "r_long_only", "r_notional_cap", "m_short_only", "m_exit_policy",
+                          "b_risk_pct", "b_notional_cap", "b_exit_policy")}
         d["slots"] = [dict(s, c=s["c"].to_dict() if s["c"] is not None else None) for s in self.slots]
         return d
 
@@ -169,6 +182,11 @@ class Book:
     def _skip(self, g, why):
         k = f"{GN[g]}:{why}"
         self.skips[k] = self.skips.get(k, 0) + 1
+
+    def _realize(self, g, pnl):
+        while len(self.realized) <= g:    # B (g = 4) gets its cell at its first close: a book without B keeps four
+            self.realized.append(0.0)
+        self.realized[g] += pnl
 
     def positions(self):
         return [(k, s) for k, s in enumerate(self.slots) if s["c"] is not None]
@@ -231,7 +249,8 @@ class Book:
             L = c.L
             step = c.step
             tick = c.tick
-            if w[g] == 0:
+            wg = w[g] if g < 4 else 0.     # B has no weight: Book.b_risk_pct sizes it
+            if (self.b_risk_pct if g == 4 else wg) == 0:
                 self._skip(g, "disabled")
                 acts.append(dict(type="skip", i=i, cand=c, reason="disabled"))
                 continue
@@ -273,23 +292,37 @@ class Book:
                     g == 2 and count < cap and slot >= 0) else "slots"))
                 continue
             a = rows(c, i)
-            sleeve_capital = self.wallet * w[g]
+            sleeve_capital = self.wallet * wg
             capital = sleeve_capital * self.risk_mult
-            eqcap = eventeq * w[g] * self.risk_mult
+            eqcap = eventeq * wg * self.risk_mult
             avail = max(0., min(self.wallet, eventeq) - used)
-            sav = avail if self.margin == "pooled" else max(0., min(self.wallet, eventeq) * w[g] - sused)
+            sav = avail if self.margin == "pooled" or g == 4 else max(0., min(self.wallet, eventeq) * wg - sused)
             reg = self.regime(i)
-            side_factor = 1. + .25 * sd * reg / 5.
+            side_factor = 1. + .25 * sd * reg / 5. if g != 4 else 1.   # B: the research sized without the V5 factor
             totalcap = self.risk_mult * max(0., min(self.wallet, eventeq)) * (.06 * w[0] + .02 * w[1] + .02 * w[2] + .05 * w[3])
             heldrisk = 0.
             for k in range(SLOTS):
                 s = self.slots[k]
-                if s["c"] is not None:
+                if s["c"] is not None and s["c"].g != 4:   # B risk is outside the M/D/R/H total (its own b_risk_pct)
                     heldrisk += s["q"] * s["dist"]
             remaining = max(0., totalcap - heldrisk)
             e = c.e
             st = c.sl
-            if g == 1:
+            if g == 4:
+                # breakdown_design PLAN 3 (combo.py W2.size): quantity fixed when the market order is sent, on the close
+                # of the confirming minute `ref`: min(wallet × risk ÷ (stop − ref), cap × wallet ÷ ref), each symbol its
+                # own cap. Liquidation buffer as M (same leverage and maintenance model).
+                ref = c.info["ref"]
+                d = st - e
+                ld = (1 / L - .005) / (1 - sd * .005)
+                lp = e * (1 - sd * ld)
+                buffer = ld / (2 * (d / e + .0002 + .0005 * fee)) if d > 0 else 0.
+                want = self.wallet * self.b_risk_pct / 100 / (st - ref) if st > ref else 0.
+                if self.b_notional_cap is not None:
+                    want = min(want, self.b_notional_cap * max(0., min(self.wallet, eventeq)) / ref)
+                quantity = _floor(max(0., want) / step + 1e-9) * step
+                remaining = math.inf
+            elif g == 1:
                 e = a[0] * (1 - .0023)
                 st = _ceil(max(a[11], e + 3 * c.tp) / tick - 1e-9) * tick
                 d = st - e
@@ -345,7 +378,7 @@ class Book:
                 acts.append(dict(type="skip", i=i, cand=c, reason="min_order", qty=quantity))
                 continue
             margin_need = (quantity * e / L + quantity * e * .0005 * fee if g == 1
-                           else quantity * (a[0] if g in (0, 2) else e) * (1 / L + (.0005 * fee if g == 3 else .001)))
+                           else quantity * (a[0] if g in (0, 2, 4) else e) * (1 / L + (.0005 * fee if g == 3 else .001)))
             if margin_need > min(avail, sav) * .9:
                 self._skip(g, "margin")
                 acts.append(dict(type="skip", i=i, cand=c, reason="margin"))
@@ -357,7 +390,10 @@ class Book:
                 s["h_exit"] = dict(R_EXIT_TERMS[self.r_exit_policy])    # persist the selected terms at entry
             elif g == 0 and sd < 0 and self.m_exit_policy in M_EXIT_TERMS:
                 s["h_exit"] = dict(M_EXIT_TERMS[self.m_exit_policy])
-            s.update(c=c, q=quantity, iq=quantity, ep=e, sl=st, dist=d, best=a[4] if g in (0, 1) else e)
+            elif g == 4 and self.b_exit_policy in B_EXIT_TERMS:
+                s["h_exit"] = dict(B_EXIT_TERMS[self.b_exit_policy])
+            # B: lowest contract low since the entry starts at the entry minute's open (the modelled fill is 2 bp under it)
+            s.update(c=c, q=quantity, iq=quantity, ep=e, sl=st, dist=d, best=a[4] if g in (0, 1) else a[0] if g == 4 else e)
             cost = quantity * e * .0005 * fee
             self.wallet -= cost
             s.update(pnl=-cost, fees=cost, fundp=0., protected=True)
@@ -475,16 +511,18 @@ class Book:
             a = rows(c, i)
             reason = 0
             raw = 0.
-            mm = .005 if g == 0 else .02 + .0005 * fee if g == 1 else .01 if g == 2 else .006
+            mm = .005 if g in (0, 4) else .02 + .0005 * fee if g == 1 else .01 if g == 2 else .006
             collateral = s["ep"] / L
             lp = (s["ep"] - sd * collateral) / (1 - sd * mm)
             if g == 3:
                 lp = s["ep"] * (1 - sd * (1 / L - .006))
             last_minute = hi is not None and i == hi - 1
-            if (a[6] <= s["sl"] if sd > 0 else a[5] >= s["sl"]):
+            # B (bd.py): the 72 h limit closes at the open of its minute, before that minute's stop is looked at
+            b_timed = g == 4 and i - opened >= 4320
+            if not b_timed and (a[6] <= s["sl"] if sd > 0 else a[5] >= s["sl"]):
                 raw = min(s["sl"], a[0]) if sd > 0 else max(s["sl"], a[0])
                 reason = 1
-            elif ((g == 0 and i - opened >= 4320) or (g == 2 and i - opened >= 2880) or (g == 1 and i >= c.last)
+            elif ((g in (0, 4) and i - opened >= 4320) or (g == 2 and i - opened >= 2880) or (g == 1 and i >= c.last)
                   or (g == 3 and i - opened >= 10080)):
                 raw = a[3] if last_minute else a[0]
                 reason = 3
@@ -507,6 +545,13 @@ class Book:
                     s["best"] = min(s["best"], a[6])
                     new = _ceil((s["best"] + am * a[9]) / tick - 1e-9) * tick
                     s["sl"] = min(s["sl"], new)
+                elif g == 4:
+                    # bd.py: on the hour, stop = min(stop, lowest contract low since the entry + 3 × ATR of the 1h bar
+                    # that just closed); a[9] is that ATR in the hh:59 row only
+                    s["best"] = min(s["best"], a[2])
+                    if (i + 1) % 60 == 0 and a[9] == a[9]:
+                        new = _ceil((s["best"] + am * a[9]) / tick - 1e-9) * tick
+                        s["sl"] = min(s["sl"], new)
                 elif g == 2:
                     s["best"] = max(s["best"], a[1]) if sd > 0 else min(s["best"], a[2])
                     if (i + 1) % 5 == 0 and sd * (s["best"] - s["ep"]) >= s["dist"]:
@@ -535,7 +580,11 @@ class Book:
                              net_pnl=s["pnl"], net_R=s["pnl"] / (s["iq"] * s["dist"]), fees=s["fees"], funding=s["fundp"],
                              exit_reason=reason, exit_price=xp, final_stop=s["sl"], liquidation_price=lp,
                              initial_margin=s["iq"] * s["ep"] / L, raw_exit=raw)
-                self.realized[g] += s["pnl"]
+                self._realize(g, s["pnl"])
+                if g == 4:                # kept so that `unclose` can take this close back (the 12 h wait hangs on it)
+                    undo = self.__dict__.setdefault("b_undo", {}).setdefault(c.sym, [])
+                    undo.append([c.cid, self.lastclose.get(f"{g}:{c.sym}"), s["pnl"]])
+                    del undo[:-8]
                 self.lastclose[f"{g}:{c.sym}"] = i
                 self.slots[k] = _slot()
                 self.audit["exits"] += 1
@@ -575,8 +624,9 @@ class Book:
                 cash = c.sd * s["q"] * (price - s["ep"])
                 self.wallet += cash
                 s["pnl"] += cash
-                self.realized[c.g] += s["pnl"]
+                self._realize(c.g, s["pnl"])
                 self.lastclose[f"{c.g}:{sym}"] = i
+                self.__dict__.get("b_undo", {}).pop(sym, None)     # a real close is never taken back
                 self.slots[k] = _slot()
                 return dict(cand=c, exit_i=i, exit_price=price, reason=reason)
         return None
@@ -591,6 +641,28 @@ class Book:
                 self.slots[k] = _slot()
                 return c
         return None
+
+    def unclose(self, cid) -> bool:
+        """LIVE mode only, B: the engine never sent entry `cid`, but the book had already closed it by itself
+        (minutes caught up after a pause: entered and stopped out in the book before the engine saw the intent, which
+        it then refused as late). No position ever existed, so that close must not start the 12 h wait: put the
+        symbol's last close back to what it was before this trade and take the modelled result out of the component
+        sum. The wallet is not touched (live it is the exchange's, synced every minute). Several such trades of one
+        symbol are undone one by one in any order. True when something was undone."""
+        for sym, undo in self.__dict__.get("b_undo", {}).items():
+            for k, (ucid, prev, pnl) in enumerate(undo):
+                if ucid != cid:
+                    continue
+                if k + 1 < len(undo):
+                    undo[k + 1][1] = prev             # a later close of the symbol now follows what this one followed
+                elif prev is None:
+                    self.lastclose.pop(f"4:{sym}", None)
+                else:
+                    self.lastclose[f"4:{sym}"] = prev
+                self.realized[4] -= pnl
+                del undo[k]
+                return True
+        return False
 
     def sync_wallet(self, wallet):
         """LIVE mode only: realised wallet from the exchange replaces the book's (sizing uses the real account)."""
