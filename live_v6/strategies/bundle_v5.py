@@ -30,9 +30,13 @@ from datetime import datetime, timedelta, timezone
 
 from .base import DataNotReady, Strategy
 from . import bundle_v5_signals as SG
-from .bundle_v5_core import FIXED_RISK_MULT, GN, H_EXIT_V2, M_EXIT_TERMS, R_EXIT_TERMS, Book, Cand, fixed_fraction_weights
+from .bundle_v5_core import (B_EXIT_TERMS, FIXED_RISK_MULT, GN, H_EXIT_V2, M_EXIT_TERMS, R_EXIT_TERMS, Book, Cand,
+                             fixed_fraction_weights)
 
 log = logging.getLogger("live_v6.bundle_v5")
+CORE = GN[:4]                       # M, D, R, H: the components of LIVE_V6_BUNDLE_RISK_PCT that must all be written
+NO_FILL = ("late", "confirmed_unfilled")   # engine reasons that prove an entry order was never sent / never filled
+B_RESYNC_AFTER = (1, 5, 15)         # minutes after a B stop is seen looser on the exchange than in the book: ask again
 KST = timezone(timedelta(hours=9))
 NAN = float("nan")
 
@@ -59,6 +63,9 @@ class BundleConfig:
     r_notional_cap: float | None = None   # R notional ≤ cap × wallet (the r2_sizing grid used 2)
     m_short_only: bool = False         # M longs skipped (m_long_off)
     m_exit_policy: str | None = None   # one far whole-qty TP (+15R) on new M shorts instead of the +1R half
+    b_risk_pct: float = 0.0            # B (72 h-low breakdown short, BTC/ETH): % of the wallet risked per trade; 0 = off
+    b_notional_cap: float | None = None   # B notional per symbol ≤ cap × wallet (breakdown_design used 1)
+    b_exit_policy: str | None = None   # one far whole-qty TP (+15R) on B shorts: the trail / 72 h limit are the exits
 
     def __post_init__(self):
         if self.h_exit_policy not in (None, H_EXIT_V2):
@@ -75,6 +82,25 @@ class BundleConfig:
             raise ValueError("LIVE_V6_BUNDLE_M_EXIT_POLICY needs M > 0 in LIVE_V6_BUNDLE_RISK_PCT (M is off)")
         if self.r_notional_cap is not None and not 0 < self.r_notional_cap <= 5:
             raise ValueError(f"LIVE_V6_BUNDLE_R_NOTIONAL_CAP must be in (0, 5]: {self.r_notional_cap!r}")
+        if not (isinstance(self.b_risk_pct, (int, float)) and not isinstance(self.b_risk_pct, bool)
+                and math.isfinite(self.b_risk_pct) and self.b_risk_pct >= 0):
+            raise ValueError(f"B in LIVE_V6_BUNDLE_RISK_PCT must be a finite number >= 0: {self.b_risk_pct!r}")
+        if self.b_exit_policy is not None and self.b_exit_policy not in B_EXIT_TERMS:
+            raise ValueError(f"unknown LIVE_V6_BUNDLE_B_EXIT_POLICY: {self.b_exit_policy!r}")
+        if self.b_notional_cap is not None and (isinstance(self.b_notional_cap, bool)
+                                                or not 0 < self.b_notional_cap <= 5):
+            raise ValueError(f"LIVE_V6_BUNDLE_B_NOTIONAL_CAP must be in (0, 5]: {self.b_notional_cap!r}")
+        if self.b_exit_policy and not self.b_risk_pct > 0:
+            raise ValueError("LIVE_V6_BUNDLE_B_EXIT_POLICY needs B > 0 in LIVE_V6_BUNDLE_RISK_PCT (B is off)")
+        if self.b_risk_pct > 0:
+            if self.risk_pct is None or self.margin != "pooled":
+                raise ValueError("B > 0 needs LIVE_V6_BUNDLE_RISK_PCT with M, D, R, H and LIVE_V6_BUNDLE_MARGIN=pooled "
+                                 "(B has no IV weight and no sleeve budget)")
+            if not self.b_exit_policy:
+                raise ValueError("B > 0 needs LIVE_V6_BUNDLE_B_EXIT_POLICY=b_exit_v1 (without it the engine would place "
+                                 "the default +1R half take-profit)")
+            if self.b_notional_cap is None:
+                raise ValueError("B > 0 needs LIVE_V6_BUNDLE_B_NOTIONAL_CAP (notional per symbol, × wallet)")
 
 
 def sizing_from_env(env=None) -> dict:
@@ -88,6 +114,11 @@ def sizing_from_env(env=None) -> dict:
       LIVE_V6_BUNDLE_R_NOTIONAL_CAP=2              R notional at most this multiple of the wallet
       LIVE_V6_BUNDLE_M_SHORT_ONLY=1|0              skip M longs
       LIVE_V6_BUNDLE_M_EXIT_POLICY=m_exit_v1       optional exit recipe for newly opened M shorts (needs M_SHORT_ONLY=1, M > 0)
+      LIVE_V6_BUNDLE_RISK_PCT="...,B:2"            optional fifth entry: the B breakdown short (BTC/ETH), default 0 = off.
+                                                   B > 0 needs the two lines below, MARGIN=pooled and (live) a market
+                                                   LIVE_V6_ENTRY_MODE
+      LIVE_V6_BUNDLE_B_EXIT_POLICY=b_exit_v1       exit recipe of B shorts (one far whole-qty TP; needs B > 0)
+      LIVE_V6_BUNDLE_B_NOTIONAL_CAP=1              B notional per symbol at most this multiple of the wallet
 
     Anything malformed refuses to start - a variable that is set but empty included: a sizing the operator did not
     write down must never be picked silently.
@@ -104,17 +135,20 @@ def sizing_from_env(env=None) -> dict:
         out["r_exit_policy"] = env["LIVE_V6_BUNDLE_R_EXIT_POLICY"]
     if "LIVE_V6_BUNDLE_M_EXIT_POLICY" in env:
         out["m_exit_policy"] = env["LIVE_V6_BUNDLE_M_EXIT_POLICY"]
+    if "LIVE_V6_BUNDLE_B_EXIT_POLICY" in env:
+        out["b_exit_policy"] = env["LIVE_V6_BUNDLE_B_EXIT_POLICY"]
     for name, key in (("LIVE_V6_BUNDLE_R_LONG_ONLY", "r_long_only"), ("LIVE_V6_BUNDLE_M_SHORT_ONLY", "m_short_only")):
         if name in env:
             v = env[name].strip()
             if v not in ("0", "1"):
                 raise ValueError(f"{name} must be 0 or 1: {v!r}")
             out[key] = v == "1"
-    if "LIVE_V6_BUNDLE_R_NOTIONAL_CAP" in env:
-        try:
-            out["r_notional_cap"] = float(env["LIVE_V6_BUNDLE_R_NOTIONAL_CAP"])
-        except ValueError:
-            raise ValueError(f"LIVE_V6_BUNDLE_R_NOTIONAL_CAP must be a number: {env['LIVE_V6_BUNDLE_R_NOTIONAL_CAP']!r}")
+    for name, key in (("LIVE_V6_BUNDLE_R_NOTIONAL_CAP", "r_notional_cap"), ("LIVE_V6_BUNDLE_B_NOTIONAL_CAP", "b_notional_cap")):
+        if name in env:
+            try:
+                out[key] = float(env[name])
+            except ValueError:
+                raise ValueError(f"{name} must be a number: {env[name]!r}")
     margin = env.get("LIVE_V6_BUNDLE_MARGIN")
     if margin is not None:
         margin = margin.strip().lower()
@@ -132,7 +166,8 @@ def sizing_from_env(env=None) -> dict:
         k, sep, v = part.partition(":")
         k = k.strip().upper()
         if not sep or k not in GN or k in got:
-            raise ValueError(f"LIVE_V6_BUNDLE_RISK_PCT: bad or repeated component in {part!r} (need M, D, R, H once each)")
+            raise ValueError(f"LIVE_V6_BUNDLE_RISK_PCT: bad or repeated component in {part!r} (need M, D, R, H once each; "
+                             "B optional)")
         try:
             x = float(v)
         except ValueError:
@@ -140,9 +175,11 @@ def sizing_from_env(env=None) -> dict:
         if not math.isfinite(x) or x < 0:
             raise ValueError(f"LIVE_V6_BUNDLE_RISK_PCT: {part!r} must be a finite number >= 0")
         got[k] = x
-    if set(got) != set(GN):
+    if not set(CORE) <= set(got):
         raise ValueError(f"LIVE_V6_BUNDLE_RISK_PCT needs all of M, D, R, H: {raw!r}")
-    out["risk_pct"] = tuple(got[k] for k in GN)
+    out["risk_pct"] = tuple(got[k] for k in CORE)
+    if "B" in got:
+        out["b_risk_pct"] = got["B"]
     return out
 
 
@@ -156,7 +193,7 @@ class Market:
     def bar(self, sym, i, forming=False): raise NotImplementedError        # contract 1m (forming: open known)
     def mark(self, sym, i, forming=False): raise NotImplementedError       # mark-price 1m
     def funding(self, sym, i): raise NotImplementedError                   # Σ funding rates stamped in minute i
-    def klines(self, sym, interval, end_i, n): raise NotImplementedError   # closed contract bars, close ≤ end_i
+    def klines(self, sym, interval, end_i, n): raise NotImplementedError   # closed contract bars, close ≤ end_i (5/60/240/1440)
     def filters(self, sym): raise NotImplementedError                      # (step, minQty, minNotional, tick) | None
     def perpetuals(self): raise NotImplementedError                        # {sym: {"onboardDate": ms}}
     def daily_history(self, until_day): raise NotImplementedError          # {sym: [daily bars ≤ until_day]}
@@ -182,6 +219,8 @@ class BundleDriver:
                              r_exit_policy=self.cfg.r_exit_policy, r_long_only=self.cfg.r_long_only,
                              r_notional_cap=self.cfg.r_notional_cap,
                              m_short_only=self.cfg.m_short_only, m_exit_policy=self.cfg.m_exit_policy,
+                             b_risk_pct=self.cfg.b_risk_pct, b_notional_cap=self.cfg.b_notional_cap,
+                             b_exit_policy=self.cfg.b_exit_policy,
                              exchange_exits=isinstance(port, EnginePort),
                              risk_mult=FIXED_RISK_MULT if self.cfg.risk_pct is not None else None)
         self._regime_fn = regime                       # replay may inject; default: V5 from BTC daily closes
@@ -205,6 +244,9 @@ class BundleDriver:
         self.daily_upto = None
         self._lev = {}
         self._atr1h = {}
+        self._b_day = {}                               # B: UTC day → BTC daily gate
+        self._b_armed = {}                             # B: (sym, hour boundary) → SG.b_arm result
+        self._b_scan = {}                              # B: sym → [hour boundary, next minute to read, first break]
         self.notes: list = []
         self._warm = None                              # daily store being built ahead of the evaluation (warm_daily)
         self._warm_i = None                            # minute of its last slice
@@ -220,8 +262,16 @@ class BundleDriver:
         if self.cfg.m_short_only or self.cfg.m_exit_policy:
             self.sizing += (f" · M {'숏만' if self.cfg.m_short_only else '양방향'}"
                             + (f" 청산 {self.cfg.m_exit_policy}" if self.cfg.m_exit_policy else ""))
+        if self.cfg.b_risk_pct > 0:                    # off: the line stays what it was (a changed line is reported)
+            self.sizing += (f" · B 저점이탈 숏 {self.cfg.b_risk_pct:g}% 명목≤{self.cfg.b_notional_cap:g}배(종목별)"
+                            f" 청산 {self.cfg.b_exit_policy}")
         self.sizing_was = st.get("sizing")             # None: a state from before this field
-        log.info("bundle sizing: %s%s", self.sizing,
+        if self.cfg.b_risk_pct > 0 and self.cfg.b_notional_cap > 1:
+            # the adopted design is 1 × wallet per symbol; a larger cap is allowed (the research grid went to 5) but said
+            log.warning("B 명목 상한 %g배는 채택안(종목별 지갑 1배) 밖입니다: 두 종목 합계 명목 ≤ 지갑 %g배. breakdown_design "
+                        "결합 재생에서 한도 5배·위험 5%%부터 과다 베팅 구간(최대낙폭 84.9→86.6%% / 스트레스 88.1→94.1%%, "
+                        "하루 −10%% 이하 37→57일)", self.cfg.b_notional_cap, 2 * self.cfg.b_notional_cap)
+        log.info("bundle sizing: %s%s%s", self.sizing, "" if self.cfg.b_risk_pct > 0 else " · B 꺼짐",
                  " (LIVE_V6_BUNDLE_RISK_MULT is set but not applied in this mode)"
                  if self.cfg.risk_pct is not None and os.getenv("LIVE_V6_BUNDLE_RISK_MULT") else "")
 
@@ -296,10 +346,20 @@ class BundleDriver:
         b = self.m.bar(c.sym, i, forming)
         if b is None:
             raise DataNotReady(f"{c.sym} 1m bar {kst(i)}")
-        mk = self.m.mark(c.sym, i, forming) or b          # research astra: a missing mark minute is the contract bar
+        mk = self.m.mark(c.sym, i, forming)
         g = c.g
+        if mk is None and g == 4 and self.cfg.atomic and not forming:
+            # B live: a COMPLETED mark minute that is not published yet must not be read as the contract bar - a
+            # contract wick over the stop would send a real market exit while the exchange stop (mark price) has not
+            # fired. The forming minute is different: the open half reads only its open (funding / equity, no order),
+            # and a few seconds into a minute REST often has no forming mark bar yet - waiting for it would push the
+            # whole minute (every sleeve's stop update and entry) to the next tick for as long as B holds.
+            raise DataNotReady(f"{c.sym} 1m mark {kst(i)}")
+        mk = mk or b                                       # research astra: a missing mark minute is the contract bar
         if g == 0:
             a9 = self.atr1h(c.sym, i)
+        elif g == 4:                                   # trail on the hour: ATR of the 1h bar closing with minute i
+            a9 = self._b_atr(c.sym, i + 1) if (i + 1) % 60 == 0 and not forming else NAN
         elif g == 2:
             a9 = self.lev(c.sym, (i // 5 + 1) * 5)[1][1] if (i + 1) % 5 == 0 else NAN
         elif g == 3:
@@ -340,6 +400,19 @@ class BundleDriver:
             self._atr1h[(sym, hr)] = SG.wilder_atr(bars)[-1]
         return self._atr1h[(sym, hr)]
 
+    def _b_atr(self, sym, hr):
+        """B trail: ATR of the 1h bar that closed at `hr`, on the bars the arming uses (the unbroken run that ends
+        there). A run shorter than the arming needs must not stop the trail: then all bars, as atr1h."""
+        key = (sym, hr, "B")
+        if key not in self._atr1h:
+            bars = self.m.klines(sym, 60, hr, 1000)
+            if not bars or bars[-1]["t"] + 60 != hr:
+                raise DataNotReady(f"{sym} 1h bars up to {kst(hr)}")
+            tail = SG.b_tail(bars, 60)
+            self._atr1h = {k: v for k, v in self._atr1h.items() if k[1] >= hr - 120}
+            self._atr1h[key] = SG.wilder_atr(tail if len(tail) >= SG.B_NEED[60] else bars)[-1]
+        return self._atr1h[key]
+
     def lev(self, sym, T):
         """(j, (close, atr, hi, lo, bt)) of the last 4h bar closed at or before minute T."""
         c4 = (T // 240) * 240
@@ -361,6 +434,8 @@ class BundleDriver:
         # minute up (the minute is atomic - a DataNotReady here also postpones every stop update of open positions).
         w = self._weights(i)
         self.enabled = [g for g, weight in zip(GN, w) if weight > 0 and (g != "D" or self.cfg.d_enabled)]
+        if self.cfg.b_risk_pct > 0:
+            self.enabled.append("B")
         raw = []
         for t, kind, eid in (self._macro_at.get(i, []) if w[0] > 0 else []):
             for sym in SG.M_SYMS:
@@ -405,6 +480,8 @@ class BundleDriver:
         # D off still follows the notices while a D position is open: a later futures-delisting notice shortens its hold
         if self.cfg.d_enabled and (w[1] > 0 or any(s["c"].g == 1 for _, s in self.book.positions())):
             raw += self._d_signals(i)
+        if self.cfg.b_risk_pct > 0:
+            raw += self._b_signals(i)
         out = []
         for x in SG.research_order(raw):
             f = self.m.filters(x["sym"])
@@ -414,6 +491,115 @@ class BundleDriver:
             cid = f"{GN[x['g']]}-{x['sym']}-{x['i']}"
             out.append(Cand(cid=cid, g=x["g"], sym=x["sym"], i=x["i"], sd=x["sd"], e=x["e"], sl=x["sl"], tp=x["tp"], L=x["L"],
                             step=f[0], minq=f[1], minn=f[2], tick=f[3], last=x["last"], info=x.get("info") or {}))
+        return out
+
+    # ── B: gated 72 h-low breakdown short (research/tradebot/short_retro/breakdown_design, entry B / gate G1) ──
+    def _b_arm(self, sym, th):
+        """Arming of the hour that starts at the boundary `th` (SG.b_arm), read once per hour and symbol. Missing or
+        late bars are "not yet": DataNotReady, never "no signal"."""
+        key = (sym, th)
+        if key not in self._b_armed:
+            off = lambda why: dict(armed=False, why=why, level=NAN, atr=NAN)   # noqa: E731
+            day = (th // 1440) * 1440                  # the last completed UTC day closes here (≤ th)
+            gate = self._b_day.get(day)
+            if gate is None:
+                gate = self._b_bars(SG.B_SYMS[0], 1440, day, 2 * SG.B_SMA_DAYS)
+                if not isinstance(gate, str):          # bar_gap / short_history is not kept: read again next hour
+                    gate = SG.b_gate_daily([b["c"] for b in gate])
+                    self._b_day = {day: gate}
+            if isinstance(gate, str):
+                arm = off(gate)                        # never armed on it, and said every hour
+            elif not gate:
+                arm = off("gate_btc_daily")
+            else:
+                h4 = self._b_bars(sym, 240, (th // 240) * 240, 1000)
+                if isinstance(h4, str):
+                    arm = off(h4)
+                elif not SG.b_gate_4h(h4):
+                    arm = off("gate_4h")
+                else:
+                    h1 = self._b_bars(sym, 60, th, 1000)
+                    arm = off(h1) if isinstance(h1, str) else SG.b_line(h1)
+            self._b_armed = {k: v for k, v in self._b_armed.items() if k[1] >= th - 60}
+            self._b_armed[key] = arm
+        return self._b_armed[key]
+
+    def _b_bars(self, sym, interval, end, n):
+        """The completed `interval` bars B computes on, the last one closing at `end` - or the reason there are none.
+        A late last bar is "not yet" (DataNotReady). A hole in the reply: only the unbroken run after it is used, as if
+        the history began there, and only once it is as long as the research warm-up (SG.B_NEED: 50 daily closes,
+        101 4h bars, 72 1h bars); until then "bar_gap". Bars before a hole never enter a value. A reply without a
+        hole that is too short is "short_history": named for what it is (not a closed gate) and read again the next
+        hour - not DataNotReady, because the live market replays a cached reply to every retry of the minute (the
+        daily one for the whole UTC day), which would hold up every sleeve's stop updates for data B alone wants."""
+        bars = self.m.klines(sym, interval, end, n)
+        if not bars or bars[-1]["t"] + interval != end:
+            raise DataNotReady(f"{sym} {interval}m bars up to {kst(end)}")
+        tail = SG.b_tail(bars, interval)
+        if len(tail) >= SG.B_NEED[interval]:
+            return tail
+        return "bar_gap" if len(tail) < len(bars) else "short_history"
+
+    def _b_first_break(self, sym, th, i, level):
+        """(minute of the first completed 1m bar in [th, i) that closed below the line or None, minute of a gap or
+        None). Each bar is read once; a restart or another hour starts again from th. A bar that is not there yet is
+        DataNotReady (live). A real gap (the ok=False filler; a missing bar in replay) before the first break ends the
+        hour: what that minute closed at is unknown, so a later close would not be known to be the FIRST break."""
+        st = self._b_scan.get(sym)
+        if st is None or st[0] != th or st[1] > i:
+            st = self._b_scan[sym] = [th, th, None, None]
+        while st[2] is None and st[3] is None and st[1] < i:
+            b = self.m.bar(sym, st[1])
+            if b is None and self.cfg.atomic:
+                raise DataNotReady(f"{sym} 1m bar {kst(st[1])}")
+            if b is None or not b.get("ok", True):
+                st[3] = st[1]
+            elif b["c"] < level:
+                st[2] = st[1]
+            st[1] += 1
+        return st[2], st[3]
+
+    def _b_signals(self, i):
+        th = ((i - 1) // 60) * 60                      # the confirming bar i−1 belongs to the hour armed at th
+        out = []
+        for sym in SG.B_SYMS:
+            hourly = i == th + 1                       # one line per hour and symbol says why B is (not) waiting
+            lc = self.book.lastclose.get(f"4:{sym}")
+            if any(s["c"].g == 4 and s["c"].sym == sym for _, s in self.book.positions()):
+                why, arm = "holding", None
+            elif lc is not None and th < lc + SG.B_COOL_MIN:
+                why, arm = "cooldown", None
+            else:
+                arm = self._b_arm(sym, th)
+                why = "armed" if arm["armed"] else arm["why"]
+            if arm is None or not arm["armed"]:
+                if hourly:
+                    self._note(i, "B", sym, None, why, {})
+                continue
+            if hourly:
+                self._note(i, "B", sym, None, why, dict(level=arm["level"], atr=arm["atr"]))
+            hit, gap = self._b_first_break(sym, th, i, arm["level"])
+            if gap == i - 1:
+                self._note(i, "B", sym, None, "invalid_minutes", dict(level=arm["level"]))
+            if hit != i - 1:
+                continue                               # no close under the line yet, or the hour's break is behind us
+            ref = (self.m.bar(sym, i - 1) or {}).get("c", NAN)
+            if not ref < arm["level"]:                 # read again at the decision: the confirming close must stand
+                self._b_scan.pop(sym, None)            # scan the hour again on the retry
+                if self.cfg.atomic:
+                    raise DataNotReady(f"{sym} 1m bar {kst(i - 1)} changed")
+                continue
+            b = self.m.bar(sym, i, True)
+            if b is None and self.cfg.atomic:
+                raise DataNotReady(f"{sym} forming 1m bar {kst(i)}")
+            f = self.m.filters(sym)
+            if f is None:
+                self._note(i, "B", sym, None, "no_filters", {})
+                continue
+            sig, why = SG.b_candidate(sym, i, arm, ref, b["o"] if b is not None and b.get("ok", True) else NAN, f[3])
+            self._note(i, "B", sym, sig, why, dict(level=arm["level"], atr=arm["atr"], ref=ref))
+            if sig:
+                out.append(sig)
         return out
 
     def _note(self, i, comp, sym, sig, why, extra):
@@ -843,8 +1029,12 @@ class BundleV5(Strategy):
         self.market = market
         self.cfg = cfg or BundleConfig(schedule_path=os.getenv("LIVE_V6_BUNDLE_SCHEDULE"),
                                        d_enabled=os.getenv("LIVE_V6_BUNDLE_D", "1") != "0", **sizing_from_env())
+        if self.cfg.b_risk_pct > 0 and os.getenv("LIVE_V6_ENTRY_MODE", "market") != "market":
+            raise ValueError("B > 0 needs LIVE_V6_ENTRY_MODE=market (a breakdown short is a market order with its stop, "
+                             "never a resting limit)")
         self.port = EnginePort()
         self.drv = None
+        self._b_resync = {}                # B cid → [book stop, minute first seen looser on the exchange, requests]
 
     def _driver(self, ctx):
         self.port.observe = getattr(ctx, "bundle_decision", None)
@@ -885,6 +1075,43 @@ class BundleV5(Strategy):
             if 0 < qty <= slot["q"] and qty == float(obs["qty"]):
                 slot["q"] = qty
 
+    def _resync_b_stops(self, book, ctx, intents, i):
+        """B only. The book tightens a B stop once an hour and sends the move only when the value changes, so a move
+        the exchange did not confirm (rejected / read-back failed / restart in between) would stay undone until the
+        next change - possibly for the rest of the trade. While the engine's journal of that very entry still carries
+        a looser stop than the book, ask for the move again: 1, 5 and 15 minutes after it is first seen (the engine
+        moves a stop only tighter, places the new one before cancelling the old one and refuses in manual mode / while
+        closing). Three requests per target, not one per minute: a request whose order was accepted but could not be
+        read back leaves one more stop order on the exchange each time. `i` = the minute just processed."""
+        busy = {it["sym"] for it in intents}
+        seen = {}
+        for _, s in book.positions():
+            c = s["c"]
+            if c.g != 4:
+                continue
+            pos = getattr(ctx, "st", {}).get("pos", {}).get(c.sym)
+            if not pos or pos.get("model_entry_open") != c.i * 60_000 or pos.get("closing") or pos.get("close_held"):
+                continue
+            try:
+                loose = float(pos["stop_px"]) - s["sl"] > c.tick * .5
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not loose:
+                continue
+            st = self._b_resync.get(c.cid)
+            if st is None or st[0] != s["sl"]:         # first seen, or the book moved the stop again
+                st = [s["sl"], i, 0]
+            seen[c.cid] = st
+            if c.sym in busy or st[2] >= len(B_RESYNC_AFTER) or i < st[1] + B_RESYNC_AFTER[st[2]]:
+                continue
+            st[2] += 1
+            last = st[2] == len(B_RESYNC_AFTER)
+            log.log(logging.WARNING if last else logging.INFO, "bundle B %s stop resync %d/%d: exchange %s, book %s%s",
+                    c.sym, st[2], len(B_RESYNC_AFTER), pos["stop_px"], s["sl"],
+                    " - last request for this stop; the book still closes at market when the mark passes it" if last else "")
+            intents.append({"type": "stop", "sym": c.sym, "stop_px": s["sl"]})
+        self._b_resync = seen
+
     def on_bar_close(self, T, ctx, force=False):
         d = self._driver(ctx)
         try:
@@ -897,6 +1124,8 @@ class BundleV5(Strategy):
             self._sync_h_quantity(d.book, ctx)
         d.tick(T + int(d.cfg.delay_s * 1000) + 1)
         intents = self.port.take()
+        if d.next_i is not None:
+            self._resync_b_stops(d.book, ctx, intents, d.next_i - 1)
         if not intents:                                    # no order waits behind this: use the idle minute
             d.warm_daily()
         new = sorted({it["sym"] for it in intents if it["type"] == "enter"})
@@ -933,7 +1162,11 @@ class BundleV5(Strategy):
         does not trail or exit a position that does not exist."""
         d = self._driver(ctx)
         c = d.book.drop(cid) if cid else None
-        log.info("bundle entry %s %s not opened (%s) → slot freed: %s", sym, cid, reason, c is not None)
+        # B: the book had already closed it by itself. Taken back only on proof that no order was filled: "not_entered"
+        # can also be an entry that was filled and closed at once (stop rejected after the fill) - a real close.
+        undone = c is None and bool(cid) and reason in NO_FILL and d.book.unclose(cid)
+        log.info("bundle entry %s %s not opened (%s) → slot freed: %s%s", sym, cid, reason, c is not None,
+                 " · the book's own close of it is taken back (no 12 h wait)" if undone else "")
         self.state = {"drv": d.state_dict()}
 
     def bar_decisions(self, T, ctx, before, intents):

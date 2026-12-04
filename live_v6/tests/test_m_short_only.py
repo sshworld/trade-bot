@@ -294,9 +294,10 @@ def test_recipe_scope_refused(offline, cid, plan, side):
 def test_release_profile_is_m_2pct_short_only_with_the_far_tp(monkeypatch):
     profile = Path(__file__).resolve().parents[1] / "deploy" / "ssanggeuli-live.env"
     settings = dict(line.split("=", 1) for line in profile.read_text().splitlines())
-    assert settings["LIVE_V6_BUNDLE_RISK_PCT"] == "M:2,D:0,R:8,H:22"
+    assert settings["LIVE_V6_BUNDLE_RISK_PCT"] == "M:2,D:0,R:8,H:22,B:2"
     assert settings["LIVE_V6_BUNDLE_M_SHORT_ONLY"] == "1" and settings["LIVE_V6_BUNDLE_M_EXIT_POLICY"] == M_EXIT_V1
     monkeypatch.setenv("LIVE_V6_BUNDLE_MARGIN", "pooled")
+    monkeypatch.setenv("LIVE_V6_ENTRY_MODE", "market")
     for key, value in settings.items():
         monkeypatch.setenv(key, value)
     strategy = BundleV5(market=Market())

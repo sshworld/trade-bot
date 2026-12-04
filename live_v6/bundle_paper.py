@@ -368,6 +368,9 @@ def build_paper(rest=None, clock=time.time, notifier=None):
     cfg = BundleConfig(fee_mult=float(os.getenv("LIVE_V6_PAPER_FEE", "1")), capital=float(os.getenv("LIVE_V6_PAPER_CAPITAL", "106")),
                        schedule_path=os.getenv("LIVE_V6_BUNDLE_SCHEDULE"), d_enabled=os.getenv("LIVE_V6_BUNDLE_D", "1") != "0",
                        **sizing_from_env())
+    if cfg.b_risk_pct > 0 and port.entry_mode != "market":   # as the live strategy (BundleV5.__init__)
+        raise ValueError("B > 0 needs LIVE_V6_ENTRY_MODE=market (a breakdown short is a market order with its stop, "
+                         "never a resting limit)")
     drv = BundleDriver(m, port, cfg, state=st.get("drv"))
     if not drv.macro or max(t for t, _, _ in drv.macro) < clock() // 60:
         tg.send("⚠️ [모의] 거시지표 일정 CSV에 앞으로의 일정 없음 — M 신호 없음 (LIVE_V6_BUNDLE_SCHEDULE 갱신 필요)", kind="review")

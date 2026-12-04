@@ -755,7 +755,7 @@ class V6Engine:
                     self.skip(sym, "late", f"signal {(self.now_ms() - t) / 1000:.1f}s old > {max_age}s",
                               signal_px=it.get("signal_px"), signal_ms=it.get("model_id") or t)
                     if it.get("fixed") is not None:
-                        self._entry_failed(sym, {"bundle_cid": it.get("cid")}, "late")
+                        self._entry_failed(sym, {"bundle_cid": it.get("cid"), "model_id": it.get("model_id")}, "late")
                     continue
                 self._ef_done = False
                 ok = self.enter(sym, it["stop_dist"], t, model_id=it.get("model_id"), signal_px=it.get("signal_px"),
@@ -764,7 +764,8 @@ class V6Engine:
                     pending = any(x.get("sym") == sym and (x.get("pending") or x.get("bundle_cid") == it.get("cid"))
                                   for x in self.st["intents"].values())
                     if not pending:
-                        self._entry_failed(sym, {"bundle_cid": it.get("cid")}, "not_entered")
+                        self._entry_failed(sym, {"bundle_cid": it.get("cid"), "model_id": it.get("model_id")},
+                                           "not_entered")
             elif it["type"] == "stop":                      # bundle_v5: strategy-owned trailing stop (tighten only)
                 self.move_stop(sym, D(str(it["stop_px"])))
 
@@ -1134,6 +1135,9 @@ class V6Engine:
         amt0 = self._row_amt(pos, sym)
         if amt0 is None or amt0 != 0 or sym in self.st["pos"]:
             log.warning("entry %s refused: position %s (no averaging)", sym, "unknown" if amt0 is None else amt0)
+            if self._bundle_signal_id:                      # a bundle signal that was not taken leaves its reason
+                self.skip(sym, "position_exists", f"position {'unknown' if amt0 is None else amt0}, journal "
+                          f"{'present' if sym in self.st['pos'] else 'none'} (one position per symbol, no averaging)")
             return None
         oo = self.x("open_orders", sym)
         if any(not (o["close_position"] or o["reduce_only"]) for o in oo):
@@ -1148,12 +1152,17 @@ class V6Engine:
     def _enter(self, sym, stop_dist: Decimal, T: int, model_id=None, signal_px=None, side: int = 1, fixed=None,
                bundle_cid=None) -> bool:
         plan = fixed.get("h_exit") if fixed else None
+        if plan is None and (bundle_cid or "").startswith("B-"):
+            # a B short without its recipe would get the default +1R half take-profit and the breakeven move
+            self.skip(sym, "h_exit_scope", "a B short needs its exit recipe")
+            return False
         if plan is not None:
-            from .strategies.bundle_v5_core import H_EXIT_V2_TERMS, M_EXIT_TERMS, R_EXIT_TERMS
+            from .strategies.bundle_v5_core import B_EXIT_TERMS, H_EXIT_V2_TERMS, M_EXIT_TERMS, R_EXIT_TERMS
             comp = ("H" if plan == H_EXIT_V2_TERMS else "R" if plan in R_EXIT_TERMS.values()
-                    else "M" if plan in M_EXIT_TERMS.values() else None)
-            if comp is None or side != (-1 if comp == "M" else 1) or not (bundle_cid or "").startswith(f"{comp}-{sym}-"):
-                self.skip(sym, "h_exit_scope", "exit policy requires a recognized recipe and a new H/R long or M short")
+                    else "M" if plan in M_EXIT_TERMS.values() else "B" if plan in B_EXIT_TERMS.values() else None)
+            if (comp is None or side != (-1 if comp in ("M", "B") else 1)
+                    or not (bundle_cid or "").startswith(f"{comp}-{sym}-")):
+                self.skip(sym, "h_exit_scope", "exit policy requires a recognized recipe and a new H/R long or M/B short")
                 return False
         if side < 0 and not self.cfg.enable_short:
             self.skip(sym, "short_disabled", "short entries are off (enable_short=False)")
@@ -1976,7 +1985,14 @@ class V6Engine:
     def _entry_failed(self, sym, intent, why):
         self._ef_done = True
         hook = getattr(self.strategy, "on_entry_failed", None)
-        if hook is not None and sym not in self.st["pos"]:
+        j = self.st["pos"].get(sym)
+        # A journal on the symbol normally is this very entry (partly opened): its model slot must stay. A journal of
+        # ANOTHER entry (the model closed that position in this tick and opened the next one, while the engine has not
+        # finished closing / recording it) says nothing about this one, which was refused: free its slot, or the model
+        # would manage a position that does not exist and block the symbol until its own stop / time limit.
+        other = (j is not None and intent.get("bundle_cid") and intent.get("model_id") is not None
+                 and j.get("model_entry_open") != intent["model_id"])
+        if hook is not None and (j is None or other):
             try:
                 hook(sym, intent.get("bundle_cid"), why, self)
                 self.st["strategy"] = self.strategy.state       # the freed slot survives a restart
