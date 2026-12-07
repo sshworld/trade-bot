@@ -962,6 +962,7 @@ class EnginePort:
 
     def __init__(self):
         self.intents: list = []
+        self.line = None
         self.observe = None
         self._wait = None
 
@@ -1007,11 +1008,14 @@ class EnginePort:
                                      "fixed": fixed, "cid": c.cid,
                                      "max_age_s": 90})          # a caught-up (old) minute is never entered late
             elif t == "stop":
-                self.intents.append({"type": "stop", "sym": c.sym, "stop_px": a["stop"]})
+                self.intents.append({"type": "stop", "sym": c.sym, "stop_px": a["stop"], **self.owner(c)})
             elif t == "exit":
-                self.intents.append({"type": "exit", "sym": c.sym, "reason": f"bundle_{a['reason']}"})
+                self.intents.append({"type": "exit", "sym": c.sym, "reason": f"bundle_{a['reason']}", **self.owner(c)})
             elif t == "skip":           # live: leave a trace of every signal the book did not take, and why
                 log.info("bundle skip %s %s %s (%s)", kst(i), GN[c.g], c.sym, a["reason"])
+
+    def owner(self, candidate):
+        return {"owner": candidate.cid, "owner_time": candidate.i * 60_000} if self.line is not None else {}
 
     def take(self):
         out, self.intents = self.intents, []
@@ -1038,6 +1042,7 @@ class BundleV5(Strategy):
 
     def _driver(self, ctx):
         self.port.observe = getattr(ctx, "bundle_decision", None)
+        self.port.line = getattr(ctx, "line", None)
         if self.drv is None:
             if self.market is None:
                 from ..bundle_paper import PublicREST, RestMarket
@@ -1109,7 +1114,7 @@ class BundleV5(Strategy):
             log.log(logging.WARNING if last else logging.INFO, "bundle B %s stop resync %d/%d: exchange %s, book %s%s",
                     c.sym, st[2], len(B_RESYNC_AFTER), pos["stop_px"], s["sl"],
                     " - last request for this stop; the book still closes at market when the mark passes it" if last else "")
-            intents.append({"type": "stop", "sym": c.sym, "stop_px": s["sl"]})
+            intents.append({"type": "stop", "sym": c.sym, "stop_px": s["sl"], **self.port.owner(c)})
         self._b_resync = seen
 
     def on_bar_close(self, T, ctx, force=False):

@@ -1,3 +1,5 @@
 # live_v6 runtime (what /opt/tradebot/.venv on the VPS has)
 httpx==0.28.1
 websockets==17.3
+# Frozen LINE v1 level/indicator calculations (loaded only for LINE).
+numpy==2.5.4

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+import time
 
 
 @dataclass
@@ -18,6 +19,14 @@ class Trade:
     price: Decimal
     qty: Decimal
     t: int
+
+
+@dataclass
+class LineTrade(Trade):
+    agg_id: int | None = None
+    event_ms: int = 0
+    receive_ns: int = field(default=0, compare=False)
+    receive_ms: int = field(default=0, compare=False)
 
 
 @dataclass
@@ -66,6 +75,19 @@ def parse_market(msg: dict) -> object | None:
                                       "low": float(k["l"]), "close": float(k["c"]), "close_time": int(k["T"])},
                      bool(k["x"]), int(d["E"]))
     return None
+
+
+def parse_line_market(msg):
+    event = parse_market(msg)
+    if isinstance(event, Trade):
+        data = msg.get("data", msg)
+        try:
+            agg_id, event_ms = int(data.get("a")), int(data.get("E"))
+        except (TypeError, ValueError, OverflowError):
+            return event
+        return LineTrade(event.sym, event.price, event.qty, event.t, agg_id, event_ms,
+                         time.monotonic_ns(), time.time_ns() // 1_000_000)
+    return event
 
 
 def parse_user(d: dict) -> object | None:
