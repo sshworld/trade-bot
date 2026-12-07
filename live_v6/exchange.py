@@ -22,8 +22,9 @@ import hmac
 import logging
 import os
 import sys
+import threading
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import httpx
@@ -105,6 +106,8 @@ def _norm_algo(o: dict) -> dict:
 
 
 class BinanceREST:
+    line = None
+
     def __init__(self, base_url: str, api_key: str, api_secret: str, timeout: float = 10.0,
                  transport: httpx.BaseTransport | None = None):
         self.base_url = guard_url(base_url)
@@ -118,6 +121,7 @@ class BinanceREST:
         self.used_weight_1m = 0
         self.weight_peaks: dict[int, int] = {}      # minute (epoch // 60) → max X-MBX-USED-WEIGHT-1M seen
         self.requests: dict[int, int] = {}          # minute → requests sent
+        self._weight_lock = threading.Lock()
 
     def __repr__(self):
         return f"BinanceREST({self.base_url})"   # never the keys
@@ -126,6 +130,12 @@ class BinanceREST:
         self._client.close()
 
     def _note_weight(self, r):
+        if self.line is not None:
+            with self._weight_lock:
+                return self._record_weight(r)
+        self._record_weight(r)
+
+    def _record_weight(self, r):
         m = int(self.clock() // 60)
         self.requests[m] = self.requests.get(m, 0) + 1
         w = r.headers.get("X-MBX-USED-WEIGHT-1M") or r.headers.get("x-mbx-used-weight-1m")
@@ -197,6 +207,9 @@ class BinanceREST:
     def exchange_info(self) -> dict:
         return self._req("GET", "/fapi/v1/exchangeInfo", signed=False)
 
+    def server_time(self):
+        return int(self._req("GET", "/fapi/v1/time", signed=False)["serverTime"])
+
     def klines(self, symbol, interval, limit=100) -> list[dict]:
         rows = self._req("GET", "/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit}, signed=False)
         return [{"open_time": int(r[0]), "open": float(r[1]), "high": float(r[2]), "low": float(r[3]),
@@ -217,6 +230,13 @@ class BinanceREST:
         for t, r in out:
             dedup[t] = r
         return sorted(dedup.items())
+
+    def line_klines(self, symbol, interval, start_ms, end_ms):
+        window_ms = 1000 * 60_000 if interval == "1m" else 200 * 86_400_000
+        rows = self._req("GET", "/fapi/v1/klines", {"symbol": symbol, "interval": interval, "startTime": start_ms,
+                         "endTime": min(end_ms, start_ms+window_ms-1), "limit": 1000}, signed=False)
+        return [{"open_time": int(r[0]), "open": float(r[1]), "high": float(r[2]), "low": float(r[3]),
+                 "close": float(r[4]), "close_time": int(r[6])} for r in rows]
 
     def mark_prices(self) -> dict[str, Decimal]:
         return {d["symbol"]: Decimal(d["markPrice"]) for d in self._req("GET", "/fapi/v1/premiumIndex", signed=False)}
@@ -244,10 +264,40 @@ class BinanceREST:
         d = self._req("GET", "/fapi/v2/account")
         for a in d.get("assets", []):
             if a.get("asset") == "USDT":
-                return {"wallet": Decimal(a["walletBalance"]), "available": Decimal(a["availableBalance"]),
-                        "equity": Decimal(a.get("marginBalance") or a["walletBalance"]),    # wallet + unrealized
-                        "margin_used": Decimal(a.get("initialMargin") or 0)}
+                account = {"wallet": Decimal(a["walletBalance"]), "available": Decimal(a["availableBalance"]),
+                           "equity": Decimal(a.get("marginBalance") or a["walletBalance"]),
+                           "margin_used": Decimal(a.get("initialMargin") or 0)}
+                if self.line is not None:
+                    account["equity_confirmed"] = a.get("marginBalance") not in (None, "")
+                    self._line_exposure(account, d.get("positions"))
+                return account
         raise ExchangeError("no USDT asset in account")
+
+    @staticmethod
+    def _line_exposure(account, positions):
+        margins, exposure = {}, {}
+        complete = isinstance(positions, list)
+        for row in positions if complete else ():
+            if not isinstance(row, dict) or not isinstance(sym := row.get("symbol"), str) or not sym:
+                complete = False
+                continue
+            try:
+                margin = Decimal(str(row.get("openOrderInitialMargin") or 0))
+                if not margin.is_finite() or margin < 0:
+                    raise ValueError
+                margins[sym] = margin
+                qty = Decimal(str(row.get("positionAmt") or 0))
+                if not qty.is_finite():
+                    raise ValueError
+                if qty and sym.endswith("USDT"):
+                    entry = Decimal(str(row.get("entryPrice")))
+                    upnl = Decimal(str(row.get("unrealizedProfit")))
+                    if row.get("positionSide", "BOTH") != "BOTH" or not entry.is_finite() or not upnl.is_finite():
+                        raise ValueError
+                    exposure[sym] = (qty, entry, upnl)
+            except (InvalidOperation, ValueError, TypeError):
+                complete = False
+        account.update(order_margin_by_symbol=margins, mark_exposure=exposure, exposure_confirmed=complete)
 
     def positions(self, symbols) -> dict[str, dict]:
         """Rows the exchange actually returned. A requested symbol with no row is absent, not amount 0:
@@ -310,9 +360,36 @@ class BinanceREST:
 
     def user_trades(self, symbol, start_ms) -> list[dict]:
         rows = self._req("GET", "/fapi/v1/userTrades", {"symbol": symbol, "startTime": int(start_ms), "limit": 1000})
+        return self._trades(rows)
+
+    @staticmethod
+    def _trades(rows):
         return [{"order_id": str(r["orderId"]), "trade_id": str(r.get("id") or ""), "side": r["side"],
                  "price": Decimal(r["price"]), "qty": Decimal(r["qty"]), "commission": Decimal(r["commission"]),
                  "realized_pnl": Decimal(r.get("realizedPnl", "0")), "time": int(r["time"])} for r in rows]
+
+    def line_trades(self, symbol, start_ms, from_id=None):
+        """First page by time, then strictly increasing trade ID (several fills may share a millisecond)."""
+        until = int(self.clock() * 1000)
+        result = []
+        while start_ms <= until:
+            end = min(start_ms + 7 * 86_400_000 - 1, until)
+            params = {"fromId": from_id} if from_id is not None else {"startTime": start_ms, "endTime": end}
+            rows = self._req("GET", "/fapi/v1/userTrades", dict(params, symbol=symbol, limit=1000), critical=True)
+            if not isinstance(rows, list):
+                raise ExchangeError("incomplete LINE trade page")
+            result.extend(dict(f, trade_id=str(r.get("id", "")), maker=r.get("maker"), commission_asset=r.get("commissionAsset"))
+                          for f, r in zip(self._trades(rows), rows))
+            if len(rows) == 1000:
+                next_id = int(rows[-1]["id"]) + 1
+                if from_id is not None and next_id <= from_id:
+                    raise ExchangeError("LINE trade cursor did not advance")
+                from_id = next_id
+            elif from_id is not None or end == until:
+                break
+            else:
+                start_ms = end + 1
+        return result
 
     def income(self, symbol, income_type, start_ms) -> list[dict]:
         p = {"startTime": int(start_ms), "limit": 1000}
@@ -342,6 +419,13 @@ class BinanceREST:
         self._req("DELETE", "/fapi/v1/listenKey", signed=False, key_only=True)
 
     # ── writes ──
+    def _order(self, raw):
+        order = _norm_order(raw)
+        if self.line is not None:
+            order.update(symbol=raw.get("symbol"), side=raw.get("side"), type=raw.get("type"),
+                         reduce_only=str(raw.get("reduceOnly")).lower() == "true")
+        return order
+
     def set_margin_type(self, symbol, mt="ISOLATED"):
         try:
             self._req("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": mt})
@@ -362,14 +446,19 @@ class BinanceREST:
              "newOrderRespType": "RESULT"}
         if reduce_only:
             p["reduceOnly"] = "true"
-        return _norm_order(self._req("POST", "/fapi/v1/order", p, critical=bool(reduce_only)))   # closes: protective
+        return self._order(self._req("POST", "/fapi/v1/order", p, critical=bool(reduce_only)))   # closes: protective
 
     def limit_postonly(self, symbol, side, qty, price, client_id) -> dict:
         """LIMIT GTX (post-only) entry. Binance refuses an order that would take liquidity (-5022) or answers EXPIRED;
         both reach the caller (OrderRejected / status EXPIRED with nothing filled)."""
         p = {"symbol": symbol, "side": side, "type": "LIMIT", "timeInForce": "GTX", "quantity": fmt(qty),
              "price": fmt(price), "newClientOrderId": client_id, "newOrderRespType": "RESULT"}
-        return _norm_order(self._req("POST", "/fapi/v1/order", p))
+        return self._order(self._req("POST", "/fapi/v1/order", p))
+
+    def limit_gtc(self, symbol, side, qty, price, client_id) -> dict:
+        p = {"symbol": symbol, "side": side, "type": "LIMIT", "timeInForce": "GTC", "quantity": fmt(qty),
+             "price": fmt(price), "newClientOrderId": client_id, "newOrderRespType": "RESULT"}
+        return self._order(self._req("POST", "/fapi/v1/order", p))
 
     def stop(self, symbol, side, trigger, client_id, qty=None) -> dict:
         """Exchange-side STOP_MARKET on MARK_PRICE. Default closePosition=true (closes exactly the live qty, whatever it
@@ -391,7 +480,7 @@ class BinanceREST:
 
     def get_order(self, symbol, client_id) -> dict | None:
         try:
-            return _norm_order(self._req("GET", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": client_id}, critical=True))
+            return self._order(self._req("GET", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": client_id}, critical=True))
         except OrderRejected as e:
             if e.code == -2013:
                 return None
@@ -408,11 +497,15 @@ class BinanceREST:
             raise
         oid = str(a.get("actualOrderId") or "")
         out = {"status": a.get("algoStatus"), "order_id": oid or None, "executed_qty": Decimal(0), "avg_price": Decimal(0)}
+        if self.line is not None:
+            out.update(id=str(a.get("algoId")), client_id=a.get("clientAlgoId"), symbol=a.get("symbol"))
         if oid and oid != "0":
             raw = self._req("GET", "/fapi/v1/order", {"symbol": symbol, "orderId": oid}, critical=True)
             if out["status"] == "FINISHED" and raw.get("status") in ("EXPIRED", "EXPIRED_IN_MATCH"):
                 if str(raw.get("orderId")) != oid or raw.get("executedQty") in (None, ""):
                     raise ExchangeError(f"algo_order: incomplete expired child for {symbol} {client_id}")
+            if self.line is not None and (str(raw.get("orderId")) != oid or raw.get("symbol", symbol) != symbol):
+                raise ExchangeError(f"algo_order: child identity mismatch for {symbol}")
             o = _norm_order(raw)
             out.update(executed_qty=o["executed_qty"], avg_price=o["avg_price"], order_status=o["status"])
         return out

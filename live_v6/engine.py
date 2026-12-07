@@ -28,15 +28,16 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from . import strategy as S
 from .events import MARKET_EVENTS, AccountUpdate, Kline, Mark, OrderUpdate, StreamStatus, Trade
 from .strategies.base import DataNotReady
-from .exchange import ExchangeError, ExchangeUnavailable, OrderRejected, RateLimited, WouldTrigger, rules_from_info
+from .exchange import BinanceREST, ExchangeError, ExchangeUnavailable, OrderRejected, RateLimited, WouldTrigger, rules_from_info
 from .notify import Notifier
 from .rules import D, SymbolRules, stop_price
 from .sizing import TAKER_FEE, Sized, SizingParams, precheck_order, size_entry
@@ -256,6 +257,16 @@ class V6Engine:
         inner = getattr(ex, "inner", ex)
         if hasattr(inner, "on_rate_limit"):
             inner.on_rate_limit = self._on_rate_limit
+        self.bundle = getattr(strategy, "name", "") == "bundle_v5"
+        self._external_symbols = set()
+        self._bundle_sent = {}
+        self.line = None
+        saved_line = self.st.get("line_v1")
+        if self.bundle or (isinstance(saved_line, dict) and saved_line.get("trades")):
+            from .line_v1.config import configure
+            self.line = configure(self, os.environ)
+        if isinstance(inner, BinanceREST):
+            inner.line = self.line
 
     # ───────────────────────── infra ─────────────────────────
     def now_ms(self) -> int:
@@ -280,7 +291,16 @@ class V6Engine:
     def x(self, name, *a, **kw):
         """Exchange call with §8c L0 accounting: a transient error (timeout / 5xx / 429 / 418 / network) pauses NEW
         entries only — never closes anything; 3 successful calls clear it; alert only if it lasts > 60 s."""
+        if self.line is not None and a and name in ("stop", "take_profit", "market", "limit_postonly", "set_margin_type", "set_leverage"):
+            sym = a[0]
+            if sym in self._external_symbols or self.line.owns(sym):
+                raise ExchangeError(f"{sym} ownership unresolved")
+            if name in ("stop", "take_profit", "market", "limit_postonly"):
+                cid = a[4] if name == "limit_postonly" else a[3]
+                self._bundle_sent.setdefault(sym, set()).add(cid)
         if name == "cancel" and len(a) > 1 and isinstance(a[1], dict):
+            if self.line is not None and a[1].get("client_id") not in self._bundle_order_ids(a[0]):
+                raise ExchangeError(f"{a[0]} cancellation without a journalled order ID")
             now = self.clock()
             self._own_cancels[str(a[1].get("client_id"))] = now      # our cancel → its CANCELED event is expected
             for k in [k for k, t in self._own_cancels.items() if now - t > 3600]:
@@ -294,11 +314,36 @@ class V6Engine:
             self.block(API_ERRORS, f"{name}: {str(e)[:80]}")
             raise
         self._ok_streak += 1
+        if self.line is not None and name == "open_orders" and a[0] in self.st["pos"]:
+            own = self._bundle_order_ids(a[0])
+            if any(o["client_id"] not in own for o in r):
+                self._external_symbols.add(a[0])
+                r = [o for o in r if o["client_id"] in own]
+            else:
+                self._external_symbols.discard(a[0])
         if self._ok_streak >= self.cfg.api_recover_n:
             self._fault_since = None
             if API_ERRORS in self.blocks:
                 self.unblock(API_ERRORS)
         return r
+
+    def _bundle_order_ids(self, sym):
+        ids = set(self._bundle_sent.get(sym, ()))
+        ids.update(self.meta.get("cleanup_due", {}).get(sym, ()))
+        for cid, it in self.st["intents"].items():
+            if it["sym"] == sym:
+                ids.update((cid, cid+"p", (it.get("pending") or {}).get("ocid")))
+        j = self.st["pos"].get(sym) or self.meta.get("manual", {}).get(sym, {}).get("journal")
+        if j:
+            cid = j["cid"]
+            ids.update((cid, cid+"p"))
+            for leg in ("t1", "t2"):
+                rev = int(j.get("tp_revisions", {}).get(leg, {}).get("rev", 0))
+                ids.update(self._tp_cid(j, leg, i) for i in range(rev+1))
+            for suffix, count in (("s", "stop_seq"), ("x", "exit_seq")):
+                ids.update(f"{cid}{suffix}{i}" for i in range(int(j.get(count, 0))))
+        ids.discard(None)
+        return ids
 
     TRANSIENT = (API_ERRORS, WS_STALE, RATE_LIMIT)
 
@@ -413,9 +458,14 @@ class V6Engine:
             active = [*self.st["pos"], *self.st["unknown"], *(it["sym"] for it in self.st["intents"].values())]
             self.cfg.symbols = tuple(dict.fromkeys((*self.cfg.symbols, *active)))
             self.load_rules()
+            if self.line is not None:
+                self.line.start()
+                self.line.retire_if_idle()
             self.resolve_intents()
             self.reconcile()
             for s in self.cfg.symbols:
+                if self.line is not None and self._skip_startup_config(s):
+                    continue
                 if s not in self.st["pos"] and s not in self.st["unknown"] and not self.in_manual(s):
                     self.pace()
                     self.ensure_isolated(s)
@@ -437,6 +487,10 @@ class V6Engine:
         except ExchangeError as e:
             log.error("startup failed, entries stay blocked: %s", e)
 
+    def _skip_startup_config(self, sym):
+        return (sym in self._external_symbols or sym not in self._flat_confirmed
+                or self.line.owns(sym) or sym in self.line.symbols)
+
     def startup_leverage(self):
         """Idempotent config write: every coin without a position gets cfg.startup_leverage (so the first entry does not
         depend on an immediate read-back of a fresh change). Logged per coin; failures only logged (the entry path
@@ -451,6 +505,8 @@ class V6Engine:
             return
         for s in self.cfg.symbols:
             row = pos.get(s)
+            if self.line is not None and self._skip_startup_config(s):
+                continue
             if (row is None or self._row_amt(pos, s) != 0 or s in self.st["pos"] or s in self.st["unknown"]
                     or self.in_manual(s)):
                 log.info("startup leverage %s: position open or unknown, left at %sx", s, None if row is None else row.get("leverage"))
@@ -468,6 +524,14 @@ class V6Engine:
 
     def load_rules(self):
         info = self.x("exchange_info")
+        if self.line is not None:
+            self.line.onboard = {}
+            for row in info["symbols"]:
+                if row.get("symbol") and row.get("onboardDate"):
+                    try:
+                        self.line.onboard[row["symbol"]] = int(row["onboardDate"])
+                    except (TypeError, ValueError, OverflowError):
+                        continue
         self.rules = rules_from_info(info, self.cfg.symbols)
         for s in self.cfg.symbols:
             try:
@@ -732,6 +796,11 @@ class V6Engine:
         """Run strategy intents. Exits always; entries only inside the act window and trading period."""
         for it in intents:
             sym = it["sym"]
+            if self.line is not None and it.get("owner") and it["type"] in ("stop", "exit"):
+                journal = self.st["pos"].get(sym, {})
+                if journal.get("bundle_cid") != it["owner"] and not (
+                        not journal.get("bundle_cid") and journal.get("model_entry_open") == it.get("owner_time")):
+                    continue
             if it["type"] == "exit":
                 j = self.st["pos"].get(sym)
                 if j and not j.get("closing"):
@@ -773,6 +842,12 @@ class V6Engine:
     def on_event(self, ev):
         """Websocket event → fast safety reactions + strategy. REST stays the source of truth."""
         now = self.clock()
+        if self.line is not None:
+            from .line_v1.dispatch import Completion, RateNotice
+            self.line.on_event(ev)
+            self.line.retire_if_idle()
+            if isinstance(ev, (Completion, RateNotice)):
+                return
         if isinstance(ev, StreamStatus):
             self._stream_up[ev.name] = ev.up
             if not ev.up:
@@ -1140,6 +1215,9 @@ class V6Engine:
                           f"{'present' if sym in self.st['pos'] else 'none'} (one position per symbol, no averaging)")
             return None
         oo = self.x("open_orders", sym)
+        if self.line is not None and any(o["client_id"] not in self.meta.get("cleanup_due", {}).get(sym, ()) for o in oo):
+            self.skip(sym, "unowned_order")
+            return None
         if any(not (o["close_position"] or o["reduce_only"]) for o in oo):
             self.block(MISMATCH, f"{sym} open entry order before entry", "대조 불일치 — 신규 진입 중단")
             return None
@@ -1151,6 +1229,9 @@ class V6Engine:
 
     def _enter(self, sym, stop_dist: Decimal, T: int, model_id=None, signal_px=None, side: int = 1, fixed=None,
                bundle_cid=None) -> bool:
+        if self.line is not None and self.line.owns(sym):
+            self.skip(sym, "line_occupied")
+            return False
         plan = fixed.get("h_exit") if fixed else None
         if plan is None and (bundle_cid or "").startswith("B-"):
             # a B short without its recipe would get the default +1R half take-profit and the breakeven move
@@ -1215,6 +1296,9 @@ class V6Engine:
         if got is None:
             return False
         sz, acct, ref = got
+        if self.line is not None and not self.line.allows_bundle(sym, side, sz, acct, pos):
+            self.skip(sym, "line_reserved", "account risk, margin or slot reserved by an open trade")
+            return False
         # leverage set + read-back; the same fresh positions read is the FINAL gate right before the order:
         # no averaging, ISOLATED, max positions, total open risk ≤ 2.5% (TA: enforced at order placement)
         try:
@@ -1265,6 +1349,9 @@ class V6Engine:
         if got is None:
             return False
         sz, acct, ref = got
+        if self.line is not None and not self.line.allows_bundle(sym, side, sz, acct, pos):
+            self.skip(sym, "line_reserved", "final order exceeds shared account risk, margin or slots")
+            return False
         if sum(b["risk_frac"] for b in book) + sz.risk_frac > sz.cap_frac + 1e-12:
             self.skip(sym, sz.cap_label, f"open {sum(b['risk_frac'] for b in book):.4%} + {sz.risk_frac:.4%}")
             return False
@@ -1436,6 +1523,8 @@ class V6Engine:
              "planned_qty": intent["qty"], "stop_seq": 0, "exit_seq": 0}
         j.update({k: intent.get(k) for k in LOG_INTENT_KEYS},                 # live log only: copied at entry
                  signal_ms=intent.get("model_id", intent["T"]), entry_fill_ms=o.get("update_time") or None)
+        if self.line is not None and intent.get("bundle_cid"):
+            j["bundle_cid"] = intent["bundle_cid"]
         if "h_exit" in intent:
             j["h_exit"] = dict(intent["h_exit"])
             j["stop_px_entry"] = str(stp)  # a delayed entry recovery can adopt TPs after the first trail update
@@ -1925,6 +2014,12 @@ class V6Engine:
             ocid = f"{cid}L{attempt}"
             try:
                 px = self._postonly_px(sym, side)
+                if self.line is not None and self.line.trades:
+                    sized = replace(sz, risk_usdt=abs(px - sz.stop_px) * sz.qty, margin=px * sz.qty / sz.lev)
+                    if not self.line.allows_bundle(sym, side, sized, self.x("account"),
+                                                   self.x("positions", self.line.symbols), exclude_intent=cid):
+                        self._postonly_abandon(sym, cid, intent, "line_reserved", f"post-only price {px}")
+                        return False
             except ExchangeError as e:
                 self._postonly_abandon(sym, cid, intent, "postonly_quote_unavailable", str(e)[:120])
                 return False
@@ -2053,6 +2148,8 @@ class V6Engine:
             side = int(it.get("side", 1))
             if self.in_manual(sym):
                 handover = "manual_mode"
+            elif self.line is not None and self.now_ms() < (self.meta.get("daily_halt") or {}).get("until_ms", 0):
+                handover = "daily_halt"
             elif j is not None and j.get("closing"):
                 handover = "closing"
             elif amt is not None and (amt * side < 0 or (D(pd_["filled"]) > 0 and abs(amt) < D(pd_["filled"]))):
@@ -3356,6 +3453,8 @@ class V6Engine:
             rec["source"] = "exchange+manual"
         rec["outcome"] = REASON_KO.get(reason.split(" ")[0], reason)   # TA: TP1 then the BE stop = "1차 익절 후 본절"
         t_x = max((f["time"] for f in exit_fills), default=self.now_ms())
+        if self.line is not None and j.get("bundle_cid") and hasattr(self.strategy, "holds_entry"):
+            model_hook = model_hook and self.strategy.holds_entry(sym, j["bundle_cid"], self)
         if model_hook and reason.split(" ")[0] not in MODEL_EXITS:   # exchange stop / safety close, not a model exit
             if self.strategy.on_live_closed(sym, j.get("model_entry_open"), reason, t_x, self):
                 rec["model_closed"] = "stop_out"
@@ -3415,6 +3514,8 @@ class V6Engine:
         incomplete = []
         for sym in watch_symbols:
             amt = self._row_amt(pos, sym)
+            if self.line is not None and self.line.owns(sym):
+                continue
             if amt is None:
                 continue                                 # unknown: keep the journal in risk, do not cancel SL/TP
             j = self.st["pos"].get(sym)
@@ -3427,6 +3528,15 @@ class V6Engine:
             except ExchangeError as e:
                 incomplete.append(f"{sym} open_orders: {e}")
                 continue                                  # preserve orders here, still protect the other symbols
+            if self.line is not None and j is None and not any(i["sym"] == sym for i in self.st["intents"].values()):
+                known = self.meta.get("cleanup_due", {}).get(sym, ())
+                if amt or any(o["client_id"] not in known for o in orders):
+                    self._external_symbols.add(sym)
+                    for o in orders:
+                        if o["client_id"] in known and self._is_own_reducing(o):
+                            self._cancel_quiet(sym, o)
+                    continue
+                self._external_symbols.discard(sym)
             snap = None
             if j and amt != 0 and not self.in_manual(sym):
                 stop = self.find_stop(amt, orders)
@@ -3438,6 +3548,8 @@ class V6Engine:
                 snap = {"cid": j["cid"], "time": self.now_ms(), "qty": str(abs(amt)),
                         "stop": str(stop["stop_price"]) if stop else None, "legs": legs}
                 self.protection_snapshot[sym] = snap
+            if self.line is not None and j and sym in self._external_symbols:
+                continue
             if self.in_manual(sym):                             # manual mode: no bot order on this coin at all
                 self._manual_tick(sym, amt, orders)
                 continue
@@ -3488,6 +3600,8 @@ class V6Engine:
                     side = 1 if int(j.get("side", 1)) > 0 else -1
                     amt = D(j.get("qty") or 0) * side or Decimal(side)
             if amt == 0:
+                if self.line is not None and not orders and not j:
+                    self._bundle_sent.pop(sym, None)
                 u = self.st["unknown"].pop(sym, None)
                 if u is not None:                               # TA R4: resolved by hand (or its stop fired)
                     self.save()
@@ -3902,6 +4016,9 @@ class V6Engine:
         self.meta["daily_halt"] = {"trigger_ms": now, "until_ms": until, "day_start_equity": str(base),
                                    "equity_at_trigger": str(adj), "line": str(line)}
         self.save()
+        if self.line is not None:
+            self.line.suspend("daily_halt")
+            self.poll_postonly()
         self._emit("daily", lambda: {"event": "halt", "halt_reason": "daily_loss", "detail": reason, "trigger_time": now,
                                      "trigger_time_kst": kst(now), "resume_time_kst": kst(until), "day_start_equity": str(base),
                                      "equity_at_trigger": str(adj), "line": str(line),
@@ -4055,6 +4172,9 @@ class V6Engine:
         except Exception:  # noqa: BLE001  never skip the guards / dead-man below; bar_guard alerts if it persists
             log.exception("bar decision failed (retry next tick)")
         self.bar_guard()
+        if self.line is not None:
+            self.line.tick()
+            self.line.retire_if_idle()
         ok = self.healthy()
         self.meta["health"] = {"t": self.now_ms(), "ok": ok, "blocks": sorted(self.blocks)}   # read by the external
         if self.deadman is not None:                                                     # pinger (heartbeat_ping.sh)

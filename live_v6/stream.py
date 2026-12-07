@@ -15,7 +15,7 @@ import time
 
 from websockets.sync.client import connect
 
-from .events import StreamStatus, parse_market, parse_user
+from .events import StreamStatus, parse_line_market, parse_market, parse_user
 from .exchange import MAINNET_WS, TESTNET_WS
 
 log = logging.getLogger("live_v6.stream")
@@ -82,6 +82,7 @@ class _WsThread(threading.Thread):
 
 class MarketStream(_WsThread):
     name_ = "market"
+    line = None
 
     def __init__(self, ws_base, symbols, intervals=("1m", "4h"), trades=False, q=None, **kw):
         super().__init__(q if q is not None else queue.Queue(), **kw)
@@ -98,6 +99,8 @@ class MarketStream(_WsThread):
         return self._url
 
     def parse(self, msg):
+        if self.line is not None:
+            return parse_line_market(msg)
         return parse_market(msg)
 
 

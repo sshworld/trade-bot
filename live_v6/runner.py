@@ -124,7 +124,16 @@ def loop_once(eng, q, budget_s: float = 1.0, clock=time.time, block: bool = True
     deadline = clock() + budget_s
     while clock() < deadline or not block:
         try:
-            ev = q.get(timeout=max(0.0, deadline - clock())) if block else q.get_nowait()
+            if block:
+                timeout = max(0.0, deadline - clock())
+                line = getattr(eng, "line", None)
+                if line is not None:
+                    timeout = line.protection_timeout(timeout)
+                    if timeout == 0:
+                        break
+                ev = q.get(timeout=timeout)
+            else:
+                ev = q.get_nowait()
         except queue.Empty:
             break
         try:
@@ -144,7 +153,12 @@ def loop_once(eng, q, budget_s: float = 1.0, clock=time.time, block: bool = True
 
 def serve(eng, q, should_stop, clock=time.time, block=True, hooks=()):
     """Production loop (run() and the end-to-end runner test share it)."""
-    eng.tick()
+    try:
+        eng.tick()
+    except Exception:
+        if getattr(eng, "line", None) is None:
+            raise
+        log.exception("initial tick failed (retry next tick)")
     while not should_stop():
         loop_once(eng, q, clock=clock, block=block, hooks=hooks)
 
@@ -195,9 +209,16 @@ def run(network=None):
     network = network or os.getenv("LIVE_V6_NETWORK", "testnet")
     state = os.getenv("LIVE_V6_STATE", f"/var/lib/live_v6/{network}.json")
     q, meter, _ = make_loop_io(eng, network, state, [], os.environ)
+    if eng.line is not None:
+        from .line_v1.dispatch import EventQueue
+        q = EventQueue(meter)
+        eng.line.io.queue = q
     ws = ws_base_for(rest.base_url)
     s = eng.strategy
     streams = [MarketStream(ws, eng.cfg.symbols, s.stream_intervals or ("1m",), s.wants_trades, q=q), UserStream(ws, rest, q=q)]
+    if eng.line is not None:
+        streams[0].line = eng.line
+        eng.line.market_stream = streams[0]
     for st in streams:
         eng._stream_up[st.name_] = False
         st.start()
@@ -214,7 +235,24 @@ def run(network=None):
                      for h in hooks] + [meter.maybe_flush]
         except Exception:  # noqa: BLE001  keep command handling and flushing if hook instrumentation fails
             hooks = hooks + [meter.maybe_flush]
-    serve(eng, q, lambda: stop["flag"], hooks=hooks)
+    try:
+        serve(eng, q, lambda: stop["flag"], hooks=hooks)
+    finally:
+        line = eng.line
+        if line is not None:
+            line.shutdown()
+            # Resolve outstanding cancellations and keep confirmed protection on open positions.
+            deadline = time.monotonic() + max(10, line.policy.ack_ms / 1000)
+            while time.monotonic() < deadline and line.draining():
+                try:
+                    eng.on_event(q.get(timeout=.1))
+                except queue.Empty:
+                    pass
+                line.drain_tick()
+            if line.draining():
+                eng.alert("LINE 종료 대조 보류", ", ".join(line.trades))
+                eng.save()
+            line.io.close()
     if cmd:
         cmd.stop()
     for st in streams:
