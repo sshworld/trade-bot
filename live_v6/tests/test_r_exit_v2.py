@@ -26,13 +26,14 @@ def test_release_profile_selects_full_2r_only_for_new_r_longs(monkeypatch):
     b = strategy.drv.book
     b.regime = lambda _: 0
     assert b.exchange_exits and b.r_exit_policy == R_EXIT_V2
+    assert strategy.cfg.risk_pct == (0, 0, 0, 0)          # 2026-12-07: R off; policy kept for any open R long
     c = rcand(stop=99.0)
-    new, = _enter(b, [c])
     with pytest.raises(ValueError, match="R_LONG_ONLY"):
         BundleConfig(**sizing_from_env({"LIVE_V6_BUNDLE_R_EXIT_POLICY": R_EXIT_V2}))
     before, = _enter(rbook(), [c])
     after, = _enter(rbook(policy=R_EXIT_V2), [c])
-    assert new["h_exit"] == after["h_exit"] == R_EXIT_V2_TERMS
+    new = after
+    assert after["h_exit"] == R_EXIT_V2_TERMS
     assert all(before[k] == after[k] for k in ("entry", "stop", "dist", "lev", "qty"))
     port = EnginePort()
     port.handle([new], c.i, SimpleNamespace(notes=[]))
