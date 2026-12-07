@@ -292,33 +292,18 @@ def test_recipe_scope_refused(offline, cid, plan, side):
 
 # ── (f) the release profile ──
 def test_release_profile_is_m_2pct_short_only_with_the_far_tp(monkeypatch):
+    # 2026-12-07: M off with every other sleeve; the exit policy line is gone because it needs M > 0.
     profile = Path(__file__).resolve().parents[1] / "deploy" / "ssanggeuli-live.env"
     settings = dict(line.split("=", 1) for line in profile.read_text().splitlines())
-    assert settings["LIVE_V6_BUNDLE_RISK_PCT"] == "M:2,D:0,R:8,H:22,B:2"
-    assert settings["LIVE_V6_BUNDLE_M_SHORT_ONLY"] == "1" and settings["LIVE_V6_BUNDLE_M_EXIT_POLICY"] == M_EXIT_V1
+    assert settings["LIVE_V6_BUNDLE_RISK_PCT"] == "M:0,D:0,R:0,H:0,B:0"
+    assert "LIVE_V6_BUNDLE_M_EXIT_POLICY" not in settings
     monkeypatch.setenv("LIVE_V6_BUNDLE_MARGIN", "pooled")
     monkeypatch.setenv("LIVE_V6_ENTRY_MODE", "market")
     for key, value in settings.items():
         monkeypatch.setenv(key, value)
     strategy = BundleV5(market=Market())
     strategy.on_start(SimpleNamespace())
-    assert strategy.cfg.risk_pct == (2, 0, 8, 22) and strategy.cfg.m_short_only and strategy.cfg.m_exit_policy == M_EXIT_V1
-    b = strategy.drv.book
-    b.regime = lambda _: 0
-    assert b.exchange_exits and b.m_short_only and b.m_exit_policy == M_EXIT_V1
-    long_, short = _enter(b, [mcand(sd=1.0, stop=99.0, sym="ETHUSDT"), mcand()])
-    assert (long_["type"], long_["reason"]) == ("skip", "m_long_off")
-    assert short["type"] == "enter" and short["h_exit"] == M_EXIT_V1_TERMS
-    assert short["qty"] * short["dist"] <= .02 * b.capital
-    assert short["qty"] * short["dist"] == pytest.approx(.02 * b.capital / 1.14, rel=.02)
-    seen = []
-    port = EnginePort()
-    port.observe = lambda kind, **kw: seen.append((kind, kw))
-    port.handle([long_, short], 900, SimpleNamespace(notes=[], macro_status="loaded", _last_macro_minute=None,
-                                                     enabled=["M"], _macro_at={}, m=None))
-    intent, = port.take()
-    assert intent["side"] == -1 and intent["fixed"]["h_exit"] == M_EXIT_V1_TERMS and intent["cid"] == f"M-{BTC}-900"
-    assert ("book_skip", "m_long_off") in [(k, kw.get("reason")) for k, kw in seen]
+    assert strategy.cfg.risk_pct == (0, 0, 0, 0) and strategy.cfg.m_exit_policy is None
 
 
 # ── review 2026-12-03 ──
