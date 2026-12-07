@@ -286,6 +286,9 @@ def test_first_boot_midday_and_net_withdrawal(monkeypatch):
     assert r.rt.available()
     r.clock.t+=86400+60
     r.rt.refresh_account()
+    assert not r.rt.available() and "base" not in r.rt.state["day"]
+    r.clock.t += 86400-60
+    r.rt.refresh_account()
     assert r.rt.available() and D(r.rt.state["day"]["base"]) == 850
 
 
@@ -751,7 +754,7 @@ def test_last_line_trade_finishes_during_halt_then_zero_restart(monkeypatch):
     r.boot()
     r.rt.refresh_account()
     assert r.rt.state["day"]["halted"] and not r.rt.available() and r.eng.entries_allowed()
-    r.clock.t += 86400 + 47
+    r.clock.t += 86400
     r.rt.refresh_account()
     assert r.rt.available() and D(r.rt.state["day"]["base"]) == 1000
 
@@ -836,8 +839,10 @@ def test_saved_midnight_snapshot_and_first_account_after_midnight():
     assert not day_check(state, start+40_000, D(1050), D(150))
     assert state["base"] == "1000" and state["halted"]
     tomorrow = start + DAY_MS
-    assert day_check(state, tomorrow+70_000, D(1200), D(200))
-    assert (state["base"], state["transfers"], state["observed_ms"]) == ("1200", "200", tomorrow+70_000)
+    assert not day_check(state, tomorrow+70_000, D(1200), D(200))
+    assert "base" not in state
+    assert day_check(state, tomorrow+70_000, D(1200), D(200), midnight=(D(1000), D(0), "income"))
+    assert (state["base"], state["transfers"], state["observed_ms"]) == ("1000", "0", tomorrow)
     assert day_check(state, tomorrow+80_000, D(1100), D(100))  # withdrawal after the snapshot
     assert not day_check(state, tomorrow+90_000, D(980), D(100))
 

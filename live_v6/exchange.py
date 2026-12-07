@@ -238,6 +238,18 @@ class BinanceREST:
         return [{"open_time": int(r[0]), "open": float(r[1]), "high": float(r[2]), "low": float(r[3]),
                  "close": float(r[4]), "close_time": int(r[6])} for r in rows]
 
+    def line_midnight_mark(self, symbol, start):
+        rows = self._req("GET", "/fapi/v1/markPriceKlines", {"symbol": symbol, "interval": "1m",
+                         "startTime": start, "endTime": start + 59_999, "limit": 1}, signed=False)
+        try:
+            row, = rows
+            mark = Decimal(str(row[1]))
+            if int(row[0]) == start and int(row[6]) == start + 59_999 and mark.is_finite() and mark > 0:
+                return mark
+        except (ValueError, TypeError, IndexError, KeyError, InvalidOperation):
+            pass
+        raise ExchangeError(f"{symbol} midnight mark unavailable")
+
     def mark_prices(self) -> dict[str, Decimal]:
         return {d["symbol"]: Decimal(d["markPrice"]) for d in self._req("GET", "/fapi/v1/premiumIndex", signed=False)}
 
@@ -275,7 +287,7 @@ class BinanceREST:
 
     @staticmethod
     def _line_exposure(account, positions):
-        margins, exposure = {}, {}
+        margins, exposure, updates = {}, {}, {}
         complete = isinstance(positions, list)
         for row in positions if complete else ():
             if not isinstance(row, dict) or not isinstance(sym := row.get("symbol"), str) or not sym:
@@ -283,12 +295,14 @@ class BinanceREST:
                 continue
             try:
                 margin = Decimal(str(row.get("openOrderInitialMargin") or 0))
-                if not margin.is_finite() or margin < 0:
+                if not margin.is_finite() or margin < 0 or sym in margins or row.get("positionSide", "BOTH") != "BOTH":
                     raise ValueError
                 margins[sym] = margin
-                qty = Decimal(str(row.get("positionAmt") or 0))
+                qty = Decimal(str(row.get("positionAmt")))
                 if not qty.is_finite():
                     raise ValueError
+                if sym.endswith("USDT") and str(row.get("updateTime")).isdigit():
+                    updates[sym] = (qty, int(row["updateTime"]))
                 if qty and sym.endswith("USDT"):
                     entry = Decimal(str(row.get("entryPrice")))
                     upnl = Decimal(str(row.get("unrealizedProfit")))
@@ -298,6 +312,8 @@ class BinanceREST:
             except (InvalidOperation, ValueError, TypeError):
                 complete = False
         account.update(order_margin_by_symbol=margins, mark_exposure=exposure, exposure_confirmed=complete)
+        if complete and updates and updates.keys() == {s for s in margins if s.endswith("USDT")}:
+            account["position_updates"] = updates
 
     def positions(self, symbols) -> dict[str, dict]:
         """Rows the exchange actually returned. A requested symbol with no row is absent, not amount 0:
@@ -391,14 +407,19 @@ class BinanceREST:
                 start_ms = end + 1
         return result
 
-    def income(self, symbol, income_type, start_ms) -> list[dict]:
+    def income(self, symbol, income_type, start_ms, *, require_complete=False) -> list[dict]:
         p = {"startTime": int(start_ms), "limit": 1000}
         if symbol:
             p["symbol"] = symbol
         if income_type:
             p["incomeType"] = income_type
         out = []
-        for r in self._req("GET", "/fapi/v1/income", p):
+        rows = self._req("GET", "/fapi/v1/income", p)
+        if require_complete and (not isinstance(rows, list) or len(rows) >= p["limit"]):
+            raise ExchangeError("incomplete KST income history")
+        for r in rows:
+            if require_complete and (not isinstance(r, dict) or not r.get("asset")):
+                raise ExchangeError("income row missing asset")
             if r.get("asset", "USDT") != "USDT":          # USDT-M ledger only
                 continue
             tid = str(r.get("tranId") or "")

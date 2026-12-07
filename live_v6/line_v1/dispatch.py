@@ -37,6 +37,7 @@ class Dispatch:
         self.follow = {}
         self.immediate = immediate
         self.io = None if immediate else ThreadPoolExecutor(8, "line-order")
+        self.safety = None if immediate else ThreadPoolExecutor(8, "line-safety")
         self.history = None if immediate else ThreadPoolExecutor(1, "line-history")
         self.queue = queue.Queue()
 
@@ -65,6 +66,8 @@ class Dispatch:
                     value, error = None, exc
             else:
                 pool = self.history if key[0] == "history" else self.io
+                if key[0] in ("first_sl", "stop", "flatten"):
+                    pool = self.safety
                 future = pool.submit(op.fn, *op.args)
                 future.add_done_callback(lambda f, cid=op.cid: self.queue.put(Completion(key, cid, f)))
                 return
@@ -82,7 +85,7 @@ class Dispatch:
             self.step(event.key, result)
 
     def close(self):
-        for pool in (self.history, self.io):
+        for pool in (self.history, self.io, self.safety):
             if pool:
                 pool.shutdown(wait=True, cancel_futures=True)
         for task in self.tasks.values():

@@ -8,7 +8,7 @@ from ..exchange import ExchangeError, OrderRejected
 from ..rules import D, ceil_to, floor_to
 from .dispatch import Call
 
-DONE = {"FILLED", "FINISHED", "CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED", "UNSENT"}
+DONE = {"FILLED", "FINISHED", "CANCELED", "CANCELLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED", "UNSENT", "ABSENT"}
 WORKING = {"NEW", "PARTIALLY_FILLED"}
 ALGO = {"pre", "sl", "tp"}
 
@@ -76,6 +76,11 @@ def recoverable(j, sym, instance, network):
         return False
 
 
+def executions_and_position(ex, sym, start, cursor):
+    fills = ex.line_trades(sym, start, cursor)
+    return fills, ex.positions((sym,)).get(sym)
+
+
 def observe_exchange(ex, sym, specs, start, cursor):
     """Run on an I/O worker with immutable identifiers. Fetch both order books and actual children."""
     opened = ex.open_orders(sym)
@@ -88,8 +93,7 @@ def observe_exchange(ex, sym, specs, start, cursor):
             if r.get("client_id", cid) != cid or r.get("symbol", sym) != sym:
                 raise ExchangeError(f"{sym} order identity mismatch")
         rows[cid] = r   # None is an explicit CID miss. Failed reads raise and cannot authorize a retry.
-    fills = ex.line_trades(sym, start, cursor)
-    pos = ex.positions((sym,)).get(sym)
+    fills, pos = executions_and_position(ex, sym, start, cursor)
     return opened, rows, fills, pos
 
 
@@ -122,6 +126,7 @@ class Orders:
         if qty > D(leg["filled"]):
             leg.update(filled=str(qty), avg=str(row.get("avg_price") or 0))
             if leg is j["entry"]:
+                j.pop("flat_seen", None)
                 first = "first_ms" not in j
                 stamp = int(when or row.get("update_time") or self.ctx.now_ms())
                 if first:
@@ -204,17 +209,23 @@ class Orders:
         await self.issue(j, leg)
         return leg
 
-    def abort(self, j, reason):
-        first = not j.get("closing")
+    def mark_closing(self, j, reason):
         j.setdefault("closing", reason)
         if gate := self.gates.get(j["entry"]["cid"]):
             gate.set()
         j["cancel_entry"] = True
+
+    def cancel_resting_entry(self, j):
+        entry = j["entry"]
+        if entry.get("oid") and not terminal(entry):
+            self.begin_cancel(j, entry, {"kind": "std", "symbol": j["sym"], "id": entry["oid"], "client_id": entry["cid"]})
+
+    def abort(self, j, reason):
+        first = not j.get("closing")
+        self.mark_closing(j, reason)
         self.ctx.save()
         if first:
-            entry = j["entry"]
-            if entry.get("oid") and not terminal(entry):
-                self.begin_cancel(j, entry, {"kind": "std", "id": entry["oid"], "client_id": entry["cid"]})
+            self.cancel_resting_entry(j)
             self.ctx.alert(f"LINE {j['sym']} 진입 중단 및 잔량 대조", f"{j['id']} {reason}")
 
     def begin_cancel(self, j, leg, row):
@@ -222,11 +233,20 @@ class Orders:
             self.rt.io.run(("cancel", leg["cid"]), lambda: self.cancel(j, leg, row))
 
     def keep_existing_protection(self, j):
-        return (j.get("quarantine") or self.rt.stopping or self.rt.protection_only or self.rt.disconnected
-                or self.rt.state["day"].get("halted") or not self.ctx.entries_allowed() or self.ctx.rate_backoff())
+        halt = self.ctx.meta.get("halted")
+        return (j.get("unmatched") or self.rt.stopping or self.rt.protection_only or self.rt.disconnected
+                or self.ctx.blocks or self.ctx.meta.get("peak_dd") or self.ctx.rate_backoff()
+                or (halt and not str(halt).startswith("daily_loss:")))
 
-    async def cancel(self, j, leg, row):
-        if row is None or (leg is not j["entry"] and net(j) > 0 and self.keep_existing_protection(j)):
+    async def cancel(self, j, leg, row, *, flat=False):
+        if not row or row.get("symbol") != j["sym"]:
+            return
+        child = leg["role"] in ALGO and row["kind"] == "std"
+        if not child and (row["client_id"] != leg["cid"] or (row["kind"] == "algo") != (leg["role"] in ALGO)):
+            return
+        if not row.get("id") or str(row["id"]) != leg.get("child" if child else "oid"):
+            return
+        if not flat and leg is not j["entry"] and net(j) > 0 and self.keep_existing_protection(j):
             return
         leg["cancel_due"] = True
         self.ctx.save()
@@ -273,7 +293,7 @@ class Orders:
             del rows[key]
         j["unmatched"] = rows
         if fills:
-            j["from_id"] = max(int(f["trade_id"]) for f in fills) + 1
+            j["from_id"] = max(j.get("from_id", 0), max(int(f["trade_id"]) for f in fills) + 1)
         # A final fill can lead the order-status endpoint. Sum unique fills as a separate observation.
         for leg in legs:
             leg_fills = [f for f in j["fills"].values() if f["cid"] == leg["cid"]]
@@ -320,15 +340,20 @@ class Orders:
         opened = {o["client_id"]: o for o in rows}
         # Never race a POST in this process, or infer absence from just an empty open-order list.
         # Two complete CID/fill/position observations also cover a restart just before the POST.
-        if not j["unmatched"] and pos and pos.get("amt") == net(j)*j["side"]:
+        flat_cleanup = (pos and pos.get("amt") == 0 and j.get("flat_seen") is not None
+                        and j.get("cancel_entry") and terminal(j["entry"]))
+        if flat_cleanup or (not j["unmatched"] and pos and pos.get("amt") == net(j)*j["side"]):
             for leg in uncertain:
                 cid = leg["cid"]
-                if (leg["status"] != "SENDING" or cid in opened or states[cid] is not None
+                if (leg["status"] != "SENDING" or cid in self.sending or cid in opened or states[cid] is not None
                         or leg.get("oid") or D(leg["filled"])):
                     leg.pop("cid_missing", None)
                     continue
                 if leg.get("cid_missing"):
-                    leg["status"] = "PLANNED" if leg is j["entry"] and not j.get("cancel_entry") else "UNSENT"
+                    if flat_cleanup:
+                        leg["status"] = "ABSENT"  # retired CID, never reuse it against this account
+                    else:
+                        leg["status"] = "PLANNED" if leg is j["entry"] and not j.get("cancel_entry") else "UNSENT"
                     leg.pop("cid_missing")
                     if leg["role"] == "sl":
                         j.pop("sl_attempt", None)
@@ -349,8 +374,10 @@ class Orders:
             try:
                 opened, pos, foreign = await self.observe(j)
             except ExchangeError:
+                j.pop("flat_seen", None)
                 if self.overdue(j):
                     self.abort(j, "protection_deadline")
+                    self.start_flatten(j)
                 return
             entry = j["entry"]
             qty = net(j)
@@ -364,9 +391,7 @@ class Orders:
                     j.pop("quarantine")
                     j["cancel_entry"] = True
             if j.get("quarantine"):
-                # A foreign resting order does not transfer ownership of our fills. Keep every
-                # protective leg and withdraw only the unfilled entry. Unattributed executions
-                # or a mismatched position forbid sizing any new order against the net account.
+                # Withdraw the remaining entry. Resting foreign orders do not change the owned size.
                 j["cancel_entry"] = True
                 if gate := self.gates.get(entry["cid"]):
                     gate.set()
@@ -374,28 +399,31 @@ class Orders:
                     entry["status"] = "UNSENT"
                 self.begin_cancel(j, entry, opened.get(entry["cid"]))
                 self.ctx.save()
-                if j.get("unmatched") or not pos or pos.get("amt") != qty*j["side"]:
-                    return
-                if qty > 0:
-                    await self.protect(j, opened, qty)
-                    return
             if pos is None or pos.get("amt") is None:
+                j.pop("flat_seen", None)
                 return
             if j.get("cancel_entry") and entry["status"] == "PLANNED":
                 entry["status"] = "UNSENT"
             if self.overdue(j):
                 self.abort(j, "protection_deadline")
             if pos["amt"] != qty*j["side"]:
-                # Account and execution snapshots can arrive in either order. Keep protection
-                # until the attributed ledger and the explicit exchange amount both read flat.
-                if pos["amt"] == 0 and qty > 0 and j.get("seen_open"):
-                    j.setdefault("flat_seen", self.ctx.now_ms())
+                if pos["amt"] == 0 and qty > 0:
+                    # The position row can lag the first fill. Stop further entry and require
+                    # a second explicit flat after its terminal ACK before removing protection.
+                    j["cancel_entry"] = True
                     self.begin_cancel(j, entry, opened.get(entry["cid"]))
+                    if terminal(entry) and j.get("flat_seen") is not None:
+                        if await self.cleanup(j, opened, external_qty=qty):
+                            continue
+                        return
+                    j["flat_seen"] = self.ctx.now_ms()
+                else:
+                    j.pop("flat_seen", None)
                 self.ctx.save()
                 return
             j.pop("flat_seen", None)
-            if qty > 0:
-                j["seen_open"] = True
+            if qty and j.get("unmatched"):
+                return
             if qty == 0 and (terminal(entry) or j.get("cancel_entry") or j.get("closing")):
                 if D(entry["filled"]) > 0:
                     j["cleanup_due"] = True
@@ -412,11 +440,10 @@ class Orders:
                 self.abort(j, "fill_after_invalid_plan")
             if j.get("cleanup_due") or any(o["role"] in ("pre", "sl") and D(o["filled"]) for o in j["legs"]):
                 self.abort(j, "residual_after_exit")
-            if not self.rt.protection_only and self.ctx.now_ms() >= j["expires"]:
+            if self.ctx.now_ms() >= j["expires"]:
                 self.abort(j, "seven_days")
             if j.get("closing"):
-                if await self.flatten(j, opened, qty):
-                    continue
+                self.start_flatten(j)
                 return
             if not await self.protect(j, opened, qty):
                 return
@@ -466,11 +493,11 @@ class Orders:
             for key in (leg["cid"], leg.get("child")):
                 row = opened.get(key)
                 if row and row["symbol"] == j["sym"] and str(row["id"]) in (leg.get("oid"), leg.get("child")):
-                    await self.cancel(j, leg, row)
+                    await self.cancel(j, leg, row, flat=True)
                     attempted = True
         return attempted
 
-    async def cleanup(self, j, opened):
+    async def cleanup(self, j, opened, *, external_qty=0):
         entry = j["entry"]
         if not terminal(entry):
             # A flat read while a GTC cancellation is in flight is not permission to remove the pre-stop.
@@ -501,19 +528,49 @@ class Orders:
             if len(funding) >= 1000:
                 return False
             j["funding"] = str(sum((D(f["amount"]) for f in funding), D(0)))
+        if external_qty:
+            j.update(closing="external_flat", external_close_qty=str(external_qty))
+            self.ctx.alert(f"LINE {j['sym']} 외부 청산 확인", f"{j['id']} · 거래소 잔량 0 · 장부 차이 {external_qty}")
         self.rt.finish(j)
         return False
 
-    async def flatten(self, j, opened, qty):
-        self.begin_cancel(j, j["entry"], opened.get(j["entry"]["cid"]))
-        if any(o["role"] == "close" and not terminal(o) for o in j["legs"]):
-            return False
-        # Cancellation can race an extra entry or a stop. Verify attributed fills and explicit amount again.
-        _, pos, foreign = await self.observe(j)
-        if foreign or not pos or net(j)*j["side"] != pos["amt"] or net(j) != qty:
-            return False
-        close = await self.add(j, "close", qty)
-        return close["status"] not in ("REJECTED", "SENDING")
+    async def owned_quantity(self, j):
+        # This read has no dependency on the historical status of an unrelated or cancelled Algo.
+        try:
+            fills, pos = await Call(executions_and_position, (self.ex, j["sym"], j["created"]-60_000,
+                                                              j.get("from_id")), j["id"])
+        except ExchangeError:
+            return None
+        if self.rt.trades.get(j["sym"]) is not j:
+            return None
+        self.absorb(j, (), {}, fills)
+        qty = net(j)
+        if pos and pos.get("amt") == qty*j["side"] and not j["unmatched"] and qty > 0:
+            return qty
+        return None
+
+    def first_stop(self, j):
+        async def protect_fill():
+            qty = await self.owned_quantity(j)
+            if not qty or j.get("closing") or any(o["role"] == "sl" and not terminal(o) for o in j["legs"]):
+                return
+            if qty < D(j["min_qty"]):
+                self.abort(j, "unprotectable_quantity")
+                self.start_flatten(j)
+                return
+            leg = self.plan_leg(j, "sl", qty, j["stop"])
+            self.send_protection(j, leg, reject_reason="stop_rejected")
+        self.rt.io.run(("first_sl", j["id"]), protect_fill)
+
+    def start_flatten(self, j):
+        async def reduce():
+            qty = await self.owned_quantity(j)
+            if qty is None or any(o["role"] == "close" and not terminal(o) for o in j["legs"]):
+                return
+            close = await self.add(j, "close", qty)
+            if close["status"] not in ("REJECTED", "SENDING"):
+                self.rt.kick(j["sym"])
+        self.rt.io.run(("flatten", j["id"]), reduce)
 
     def send_protection(self, j, leg, *, reject_reason=None):
         async def send():
@@ -522,14 +579,14 @@ class Orders:
                 return
             if leg["status"] == "REJECTED" and reject_reason:
                 self.abort(j, reject_reason)
-                if j.get("quarantine"):
-                    return  # retain the existing protection and retry on the next reconciliation
+                if leg["role"] == "sl":
+                    self.start_flatten(j)
             # Reconcile on acknowledgement. An inconclusive POST is resolved by the next
             # CID observation, without keeping the manager (and its deadline) behind it.
             if leg["status"] != "SENDING" or leg.get("oid"):
                 self.rt.kick(j["sym"])
 
-        self.rt.io.run(("protect", leg["cid"]), send)
+        self.rt.io.run(("stop" if leg["role"] == "sl" else "protect", leg["cid"]), send)
 
     async def protect(self, j, opened, qty):
         legs = j["legs"]
@@ -569,8 +626,7 @@ class Orders:
             return False
         if covered < needed:
             return False
-        if (not self.rt.protection_only and not j.get("quarantine")
-                and j["exit"] == "E2" and not needed and not j.get("be")):
+        if not self.rt.protection_only and j["exit"] == "E2" and not needed and not j.get("be"):
             await self.breakeven(j)
             if j.get("be"):
                 return True
@@ -584,7 +640,8 @@ class Orders:
             self.ctx.save()
             return False
         for o in legs:
-            if ((o["role"] == "pre" and terminal(entry)) or (o in live_sl and o is not adequate)):
+            if ((o["role"] == "pre" and terminal(entry) and not j.get("quarantine") and not self.rt.state["day"].get("halted"))
+                    or (o in live_sl and o is not adequate)):
                 await self.cancel(j, o, opened.get(o["cid"]))
         if not self.rt.protection_only and needed and (j.get("desired_tp") or j.get("replacement")) and not inflight:
             await self.replace_tp(j, opened, live_tp, needed)

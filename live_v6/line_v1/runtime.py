@@ -12,14 +12,14 @@ from ..rules import D
 from .config import SOURCE, SYMBOLS
 from .dispatch import Call, Completion, Dispatch, RateNotice
 from .orders import Orders, leg_record, net, recoverable, terminal
-from .risk import day_check, day_start, size_order
+from .risk import day_check, day_start, has_midnight_base, reconstruct_midnight, size_order
 from .timing import measure, summary
 
 log = logging.getLogger("live_v6.line")
 
 
 def transfers(ex, now):
-    rows = ex.income(None, "TRANSFER", day_start(now))
+    rows = ex.income(None, "TRANSFER", day_start(now), require_complete=True)
     if len(rows) >= 1000:
         raise ExchangeError("incomplete KST transfer history")
     return sum((D(r["amount"]) for r in rows if r["time"] <= now), D(0))
@@ -112,10 +112,13 @@ class LineRuntime:
                 j["valid_until"] = self.ctx.now_ms()
             if j["valid_until"] <= self.ctx.now_ms():
                 j.setdefault("invalid_after", j["valid_until"])
-            if (self.protection_only or self.state["day"].get("halted") or self.ctx.meta.get("daily_halt")
+            if (self.protection_only or not has_midnight_base(self.state["day"], day_start(self.ctx.now_ms()))
+                    or self.state["day"].get("halted") or self.ctx.meta.get("daily_halt")
                     or j["policy"] != self.policy.record() or j["valid_until"] <= self.ctx.now_ms()
                     or j["entry"]["status"] == "PLANNED"):
                 j["cancel_entry"] = True
+            if str(self.ctx.meta.get("halted", "")).startswith("emergency:"):
+                self.orders.abort(j, self.ctx.meta["halted"])
             self.kick(sym)
         self.ctx.save()
 
@@ -126,6 +129,10 @@ class LineRuntime:
             if sym in self.trades:
                 await self.orders.manage(self.trades[sym])
         self.io.run(("orders", sym), run, again=True)
+        j = self.trades.get(sym)
+        if (j and not j.get("closing") and net(j) > 0 and "deadline" in j
+                and not any(leg["role"] == "sl" for leg in j["legs"])):
+            self.orders.first_stop(j)
 
     def owns(self, sym):
         return (self.frozen and sym in SYMBOLS) or sym in self.trades or sym in self.claims
@@ -171,12 +178,12 @@ class LineRuntime:
         return (self.policy.risk > 0 and not self.protection_only and not self.frozen and not self.stopping and not self.disconnected
                 and self.ctx.started and self.ctx.entries_allowed() and not self.ctx.meta.get("daily_halt")
                 and not self.ctx.rate_backoff() and not self.state["day"].get("halted")
-                and self.state["day"].get("start") == day_start(self.ctx.now_ms()) and "base" in self.state["day"]
+                and has_midnight_base(self.state["day"], day_start(self.ctx.now_ms()))
                 and (not self.restoring or self.restoring == {existing}))
 
-    def account_check(self, equity, cashflow):
+    def account_check(self, equity, cashflow, *, midnight=None):
         before = dict(self.state["day"])
-        safe = day_check(self.state["day"], self.ctx.now_ms(), equity, cashflow)
+        safe = day_check(self.state["day"], self.ctx.now_ms(), equity, cashflow, midnight=midnight)
         if before != self.state["day"]:
             self.ctx.save()
         if not safe:
@@ -191,14 +198,23 @@ class LineRuntime:
                 account = await Call(self.ctx.ex.account, ())
                 if not account.get("equity_confirmed", True):
                     raise ExchangeError("LINE account equity unavailable")
-                cashflow = await Call(transfers, (self.ctx.ex, now))
-            except ExchangeError:
+                observed = self.ctx.now_ms()
+                start = day_start(now)
+                cashflow = await Call(transfers, (self.ctx.ex, observed))
+                midnight = None
+                if not has_midnight_base(self.state["day"], start):
+                    if now == observed == start:
+                        midnight = (D(account["equity"]), cashflow, "snapshot")
+                    elif day_start(observed) == start:
+                        restored = await Call(reconstruct_midnight, (self.ctx.ex, account, observed))
+                        if restored and restored[1] == cashflow:
+                            midnight = (restored[0], D(0), "income")
+            except (ExchangeError, KeyError, ValueError, TypeError, ArithmeticError):
                 self.suspend("account_unavailable")
                 return
-            if day_start(now) == day_start(self.ctx.now_ms()):
-                self.account_check(D(account["equity"]), cashflow)
-                if epoch == self.account_epoch:
-                    self.valuation = (now, D(account["equity"]), cashflow, account.get("mark_exposure", {}), {})
+            if day_start(now) == day_start(self.ctx.now_ms()) and epoch == self.account_epoch:
+                self.account_check(D(account["equity"]), cashflow, midnight=midnight)
+                self.valuation = (observed, D(account["equity"]), cashflow, account.get("mark_exposure", {}), {})
             server_time = getattr(self.ctx.ex, "server_time", None)
             if self.policy.entry == "T" and server_time and now-self.clock_sync.get("at", 0) >= 60_000:
                 begin = self.ctx.now_ms()
@@ -241,6 +257,21 @@ class LineRuntime:
     def suspend(self, reason):
         for sym in set(self.watches) | set(self.claims) | set(self.trades):
             self.cancel_pending(sym, reason)
+
+    def emergency_flatten(self, reason):
+        if self.frozen:
+            return
+        owned = [j for sym, j in self.trades.items() if sym not in self.invalid]
+        for j in owned:
+            self.orders.mark_closing(j, f"emergency: {reason}")
+        self.ctx.save()  # every symbol's decision is durable before the first cancellation or reduction
+        self.suspend("emergency")
+        for j in owned:
+            if self.trades.get(j["sym"]) is j:
+                self.orders.cancel_resting_entry(j)
+                if net(j) > 0:
+                    self.orders.start_flatten(j)
+                self.kick(j["sym"])
 
     def send_allowed(self, j):
         now = self.ctx.now_ms()
@@ -608,6 +639,7 @@ class LineRuntime:
                 continue
             if self.orders.overdue(j):
                 self.orders.abort(j, "protection_deadline")
+                self.orders.start_flatten(j)
             if s in self.published and minute > self.published[s]+1:
                 self.cancel_pending(s, "history_gap")
             if not terminal(j["entry"]) and now >= j["valid_until"]:
@@ -667,7 +699,8 @@ class LineRuntime:
             self.kick(sym)
 
     def draining(self):
-        return not self.frozen and (any(k[0] in ("orders", "reserve", "entry", "cancel", "protect") for k in self.io.tasks) or any(
+        writes = ("orders", "reserve", "entry", "cancel", "protect", "stop", "first_sl", "flatten")
+        return not self.frozen and (any(k[0] in writes for k in self.io.tasks) or any(
             not terminal(j["entry"]) or j.get("cleanup_due") or j.get("closing") or j.get("deadline")
             for sym, j in self.trades.items() if sym not in self.invalid))
 

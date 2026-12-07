@@ -258,7 +258,6 @@ class V6Engine:
         if hasattr(inner, "on_rate_limit"):
             inner.on_rate_limit = self._on_rate_limit
         self.bundle = getattr(strategy, "name", "") == "bundle_v5"
-        self._external_symbols = set()
         self._bundle_sent = {}
         self.line = None
         saved_line = self.st.get("line_v1")
@@ -293,8 +292,11 @@ class V6Engine:
         entries only — never closes anything; 3 successful calls clear it; alert only if it lasts > 60 s."""
         if self.line is not None and a and name in ("stop", "take_profit", "market", "limit_postonly", "set_margin_type", "set_leverage"):
             sym = a[0]
-            if sym in self._external_symbols or self.line.owns(sym):
+            if sym in self.line.trades or self.in_manual(sym):
                 raise ExchangeError(f"{sym} ownership unresolved")
+            j = self.st["pos"].get(sym)
+            if j and name in ("stop", "take_profit", "market") and self._bundle_opening_guard(sym, j):
+                raise ExchangeError(f"{sym} bundle entry ownership unconfirmed")
             if name in ("stop", "take_profit", "market", "limit_postonly"):
                 cid = a[4] if name == "limit_postonly" else a[3]
                 self._bundle_sent.setdefault(sym, set()).add(cid)
@@ -314,18 +316,19 @@ class V6Engine:
             self.block(API_ERRORS, f"{name}: {str(e)[:80]}")
             raise
         self._ok_streak += 1
-        if self.line is not None and name == "open_orders" and a[0] in self.st["pos"]:
-            own = self._bundle_order_ids(a[0])
-            if any(o["client_id"] not in own for o in r):
-                self._external_symbols.add(a[0])
-                r = [o for o in r if o["client_id"] in own]
-            else:
-                self._external_symbols.discard(a[0])
         if self._ok_streak >= self.cfg.api_recover_n:
             self._fault_since = None
             if API_ERRORS in self.blocks:
                 self.unblock(API_ERRORS)
         return r
+
+    def _journal_protection_ids(self, j):
+        cid = j["cid"]
+        ids = [cid + "p", *(f"{cid}s{i}" for i in range(int(j.get("stop_seq", 0))))]
+        for leg in ("t1", "t2"):
+            rev = int(j.get("tp_revisions", {}).get(leg, {}).get("rev", 0))
+            ids.extend(self._tp_cid(j, leg, i) for i in range(rev + 1))
+        return ids
 
     def _bundle_order_ids(self, sym):
         ids = set(self._bundle_sent.get(sym, ()))
@@ -333,17 +336,21 @@ class V6Engine:
         for cid, it in self.st["intents"].items():
             if it["sym"] == sym:
                 ids.update((cid, cid+"p", (it.get("pending") or {}).get("ocid")))
-        j = self.st["pos"].get(sym) or self.meta.get("manual", {}).get(sym, {}).get("journal")
+        manual = self.meta.get("manual", {}).get(sym, {})
+        ids.update(manual.get("order_cids", ()))
+        j = self.st["pos"].get(sym) or manual.get("journal")
         if j:
             cid = j["cid"]
-            ids.update((cid, cid+"p"))
-            for leg in ("t1", "t2"):
-                rev = int(j.get("tp_revisions", {}).get(leg, {}).get("rev", 0))
-                ids.update(self._tp_cid(j, leg, i) for i in range(rev+1))
-            for suffix, count in (("s", "stop_seq"), ("x", "exit_seq")):
-                ids.update(f"{cid}{suffix}{i}" for i in range(int(j.get(count, 0))))
+            ids.add(cid)
+            ids.update(self._journal_protection_ids(j))
+            ids.update(f"{cid}x{i}" for i in range(int(j.get("exit_seq", 0))))
         ids.discard(None)
         return ids
+
+    def _bundle_client_id(self, sym, cid):
+        if self.line is None:
+            return str(cid or "").startswith(self.cfg.cid_prefix)
+        return cid in self._bundle_order_ids(sym)
 
     TRANSIENT = (API_ERRORS, WS_STALE, RATE_LIMIT)
 
@@ -488,8 +495,8 @@ class V6Engine:
             log.error("startup failed, entries stay blocked: %s", e)
 
     def _skip_startup_config(self, sym):
-        return (sym in self._external_symbols or sym not in self._flat_confirmed
-                or self.line.owns(sym) or sym in self.line.symbols)
+        from .line_v1.config import SYMBOLS
+        return sym not in self._flat_confirmed or self.line.owns(sym) or sym in SYMBOLS
 
     def startup_leverage(self):
         """Idempotent config write: every coin without a position gets cfg.startup_leverage (so the first entry does not
@@ -1215,9 +1222,6 @@ class V6Engine:
                           f"{'present' if sym in self.st['pos'] else 'none'} (one position per symbol, no averaging)")
             return None
         oo = self.x("open_orders", sym)
-        if self.line is not None and any(o["client_id"] not in self.meta.get("cleanup_due", {}).get(sym, ()) for o in oo):
-            self.skip(sym, "unowned_order")
-            return None
         if any(not (o["close_position"] or o["reduce_only"]) for o in oo):
             self.block(MISMATCH, f"{sym} open entry order before entry", "대조 불일치 — 신규 진입 중단")
             return None
@@ -1571,19 +1575,19 @@ class V6Engine:
             return found
 
     # ───────────────────────── stops ─────────────────────────
-    @staticmethod
-    def find_stop(amt: Decimal, orders) -> dict | None:
+    def find_stop(self, amt: Decimal, orders) -> dict | None:
         """Exchange stop that fully protects `amt`: STOP_MARKET closePosition, or reduceOnly with qty ≥ |amt|."""
         cs = "SELL" if amt > 0 else "BUY"
         ok = [o for o in orders if o["side"] == cs and (o["type"] or "").startswith("STOP")
-              and (o["close_position"] or (o["reduce_only"] and D(o.get("qty") or 0) >= abs(amt)))]
+              and (o["close_position"] or (o["reduce_only"] and D(o.get("qty") or 0) >= abs(amt)))
+              and (self.line is None or o.get("symbol") not in self.st["pos"] or self._is_own_reducing(o))]
         ok.sort(key=lambda o: not o["close_position"])       # closePosition preferred
         return ok[0] if ok else None
 
     def _is_orphan_prearm(self, o) -> bool:
         """Bot pre-arm reduceOnly stop (`<cid>p`) whose entry intent no longer exists (rejected / resolved) and that is not a journaled position's stop."""
         cid = str(o.get("client_id") or "")
-        return (cid.startswith(self.cfg.cid_prefix) and cid.endswith("p") and bool(o.get("reduce_only"))
+        return (self._bundle_client_id(o.get("symbol"), cid) and cid.endswith("p") and bool(o.get("reduce_only"))
                 and not o.get("close_position") and cid[:-1] not in self.st["intents"])
 
     def _cancel_quiet(self, sym, o):
@@ -1593,7 +1597,7 @@ class V6Engine:
             log.error("%s cancel %s failed (reconcile retries): %s", sym, o.get("client_id"), e)
 
     def _prearm(self, sym, stop_px, qty, cid, side: int = 1) -> dict | None:
-        if sym not in self._static_symbols:
+        if self.line is not None or sym not in self._static_symbols:
             self.meta.setdefault("cleanup_due", {})[sym] = [f"{cid}p"]
             self.save()                                     # crash before the entry intent: still inspect this symbol
         try:
@@ -1992,7 +1996,7 @@ class V6Engine:
         self.save()
         for o in oo:                                              # THEN cancel the old stop(s) of ours (fresh read-back)
             if (o["client_id"] != cid and (o["type"] or "").startswith("STOP")
-                    and str(o["client_id"]).startswith(self.cfg.cid_prefix)):
+                    and self._bundle_client_id(sym, o["client_id"])):
                 self._cancel_quiet(sym, o)
         return "ok"
 
@@ -2208,7 +2212,8 @@ class V6Engine:
             oo = self.x("open_orders", sym)
         except ExchangeError:
             return
-        if any(x["close_position"] and x["side"] == self._cs(j) for x in oo):
+        if any(x["close_position"] and x["side"] == self._cs(j)
+               and (self.line is None or self._is_own_reducing(x)) for x in oo):
             it["protected"] = True
             for x in oo:
                 if str(x.get("client_id") or "") == f"{cid}p":
@@ -2374,7 +2379,7 @@ class V6Engine:
                 prot = self.find_stop(amt, oo)
                 if prot:
                     for o in oo:                              # now (and only now) drop our insufficient old stops
-                        if (o["id"] != prot["id"] and str(o["client_id"]).startswith(self.cfg.cid_prefix)
+                        if (o["id"] != prot["id"] and self._is_own_reducing(o)
                                 and o["reduce_only"] and not o["close_position"]):
                             self._cancel_quiet(sym, o)
                     return "ok"
@@ -2478,6 +2483,8 @@ class V6Engine:
     def _close_allowed(self, sym, j, amt, entry=None) -> bool:
         """C: a market close only for a position on the journal's side and no bigger than the journal qty. Other side
         → manual mode; bigger → only after reconcile judged it (foreign fill → manual mode, else qty updated)."""
+        if self.line is not None and (self.in_manual(sym) or j is not self.st["pos"].get(sym)):
+            return False
         side = 1 if int(j.get("side", 1)) > 0 else -1
         moved = (entry is not None and D(entry) > 0 and j.get("pos_entry") is not None
                  and D(j["pos_entry"]) != D(entry))          # closed and reopened by hand between two reads
@@ -2502,7 +2509,7 @@ class V6Engine:
             log.error("%s stale order query failed (reconcile retries): %s", sym, e)
 
     def _is_own_reducing(self, o):
-        return (bool(self.cfg.cid_prefix) and str(o.get("client_id") or "").startswith(self.cfg.cid_prefix)
+        return (bool(self.cfg.cid_prefix) and self._bundle_client_id(o.get("symbol"), o.get("client_id"))
                 and (o.get("reduce_only") or o.get("close_position")))
 
     def _clean_reducing(self, sym, orders):
@@ -2577,6 +2584,30 @@ class V6Engine:
         ts = [int(f.get("time") or 0) for f in rows if eid and str(f.get("order_id")) == eid]
         return min(ts) if ts else int(j.get("entry_fill_ms") or j.get("opened_ms") or 0)
 
+    def _bundle_opening_rows(self, sym, j, eid):
+        start = int(j.get("entry_fill_ms") or j.get("opened_ms") or self.now_ms()) - 60_000
+        cursor = j.get("opening_from_id")
+        if callable(getattr(self.ex, "line_trades", None)):
+            rows = self.x("line_trades", sym, start, cursor)
+        else:
+            rows = self.x("user_trades", sym, start)
+            if len(rows) >= 1000:
+                return None
+        if any(not str(f.get("trade_id", "")).isdigit() or f.get("side") not in ("BUY", "SELL") for f in rows):
+            return None
+        if cursor is None:
+            # The entry's execution ID also excludes earlier trades in the same millisecond.
+            cursor = min((int(f["trade_id"]) for f in rows if str(f.get("order_id")) == eid), default=None)
+            if cursor is None:
+                return None
+        rows = [f for f in rows if int(f["trade_id"]) >= cursor]
+        side = "BUY" if int(j.get("side", 1)) > 0 else "SELL"
+        opening = [f for f in rows if str(f.get("order_id")) != eid and f["side"] == side]
+        if rows and not opening:
+            j["opening_from_id"] = max(int(f["trade_id"]) for f in rows) + 1
+            self.save()
+        return opening
+
     def _foreign_rows(self, sym, j, *, closing: bool, with_own: bool = False):
         """Fills on `sym` since this trade's entry that no order of this trade made. closing=False: opening-side
         fills only (the bot's only opening order is the entry, so no own-id lookup). closing=True: every fill that is
@@ -2587,6 +2618,8 @@ class V6Engine:
         if not eid:
             return none
         try:
+            if self.line is not None and not closing:
+                return self._bundle_opening_rows(sym, j, eid)
             rows = self._dedupe_trade_ids(self.x("user_trades", sym, int(j.get("opened_ms") or self.now_ms()) - 60_000))
         except ExchangeError as e:
             log.error("%s foreign-fill check: user_trades failed: %s", sym, e)
@@ -2606,6 +2639,16 @@ class V6Engine:
         cs = self._cs(j)
         return ext, sum((D(f["qty"]) for f in rows if str(f.get("order_id")) in own and f.get("side") == cs), Decimal(0))
 
+    def _bundle_opening_guard(self, sym, j):
+        """An equal amount and cost can belong to a later manual entry. Only our entry may add size."""
+        ext = self._foreign_rows(sym, j, closing=False)
+        if ext is None:
+            return "skip"
+        if ext:
+            self._manual_takeover(sym, "봇 진입 주문이 아닌 체결로 포지션 변경", self._rows_txt(ext))
+            return "manual"
+        return None
+
     def _foreign_guard(self, sym, j, amt, entry=None):
         """Nonzero exchange position on a journaled coin. None = it is this journal's position; 'manual' = taken
         over (manual mode); 'skip' = cannot tell this round → leave the coin alone (no close, no stop), retry.
@@ -2624,6 +2667,8 @@ class V6Engine:
                 self.save()
             elif D(j["pos_entry"]) != D(entry):
                 moved = True
+        if self.line is not None and not (abs(amt) > D(j["qty"]) or held or moved):
+            return self._bundle_opening_guard(sym, j)
         if abs(amt) > D(j["qty"]) or held or moved:         # the bot never adds; a held journal was read flat
             if moved and not (abs(amt) > D(j["qty"]) or held) and self.now_ms() < int(j.get("mv_next_ms") or 0):
                 return "skip"
@@ -2663,7 +2708,7 @@ class V6Engine:
                     "journal": j, "booked": j is None, "book_n": 0, "book_next_ms": 0}
         self._queued.pop(sym, None)
         self._breach_seen.pop(sym, None)
-        self.st["unknown"].pop(sym, None)                   # manual mode replaces the unknown-position handling
+        self._release_unknown(sym)                          # manual mode replaces the unknown-position handling
         if j is not None:
             try:
                 if self.strategy.on_live_closed(sym, j.get("model_entry_open"), "manual_close", now, self):
@@ -2712,7 +2757,7 @@ class V6Engine:
         n, failed = 0, []
         for o in orders:
             c = str(o.get("client_id") or "")
-            if c.startswith(self.cfg.cid_prefix) and (o.get("close_position") or o.get("reduce_only")) and c not in pending:
+            if self._bundle_client_id(sym, c) and (o.get("close_position") or o.get("reduce_only")) and c not in pending:
                 try:
                     self.x("cancel", sym, o)
                     n += 1
@@ -2766,6 +2811,8 @@ class V6Engine:
         self._book_close(sym, j, "manual_close", want, entry_fills, exits, fund, opened, model_hook=False,
                          extra={"external": True, "external_qty": f"{ext_q.normalize():f}", "manual_why": m.get("why"),
                                 "exit_qty": f"{(want - need).normalize():f}", "qty_short": need > 0})
+        if self.line is not None:
+            m["order_cids"] = sorted(self._bundle_order_ids(sym))
         m.update(booked=True, journal=None, booked_cid=j.get("cid"))
         self.save()
         return True
@@ -2813,6 +2860,8 @@ class V6Engine:
         unprotected position → close ALL positions (reduceOnly MARKET) + halt."""
         self.halt(f"emergency: {reason}")
         self.alert("비상청산 — 전 포지션 정리 + 매매 중단", reason)
+        if self.line is not None:
+            self.line.emergency_flatten(reason)
         for s in list(self.st["pos"]):                   # TA R4: only positions in the state file; unknown ones keep
             self.close(s, f"emergency ({reason})")          # their exchange stop and stay for manual handling
         if self.st["unknown"]:
@@ -3390,9 +3439,13 @@ class V6Engine:
                     return "flat", Decimal(0)
             self._hold_close(sym, j, want, closed_qty, reason)   # stays open; the bound only re-alerts
             return "flat", Decimal(0)
-        base = j["cid"]
-        stops = [base + "p", *(f"{base}s{i}" for i in range(int(j.get("stop_seq", 0))))]
-        self.meta.setdefault("cleanup_due", {})[sym] = stops + [self._tp_cid(j, "t1"), self._tp_cid(j, "t2")]
+        if self.line is not None:
+            cleanup = self._journal_protection_ids(j)
+        else:
+            base = j["cid"]
+            stops = [base + "p", *(f"{base}s{i}" for i in range(int(j.get("stop_seq", 0))))]
+            cleanup = stops + [self._tp_cid(j, "t1"), self._tp_cid(j, "t2")]
+        self.meta.setdefault("cleanup_due", {})[sym] = cleanup
         self.st["pos"].pop(sym, None)
         self._book_close(sym, j, reason, want, entry_fills, exit_fills, fund, opened)
         return "flat", Decimal(0)
@@ -3514,7 +3567,7 @@ class V6Engine:
         incomplete = []
         for sym in watch_symbols:
             amt = self._row_amt(pos, sym)
-            if self.line is not None and self.line.owns(sym):
+            if self.line is not None and sym in self.line.trades:
                 continue
             if amt is None:
                 continue                                 # unknown: keep the journal in risk, do not cancel SL/TP
@@ -3528,15 +3581,6 @@ class V6Engine:
             except ExchangeError as e:
                 incomplete.append(f"{sym} open_orders: {e}")
                 continue                                  # preserve orders here, still protect the other symbols
-            if self.line is not None and j is None and not any(i["sym"] == sym for i in self.st["intents"].values()):
-                known = self.meta.get("cleanup_due", {}).get(sym, ())
-                if amt or any(o["client_id"] not in known for o in orders):
-                    self._external_symbols.add(sym)
-                    for o in orders:
-                        if o["client_id"] in known and self._is_own_reducing(o):
-                            self._cancel_quiet(sym, o)
-                    continue
-                self._external_symbols.discard(sym)
             snap = None
             if j and amt != 0 and not self.in_manual(sym):
                 stop = self.find_stop(amt, orders)
@@ -3548,8 +3592,6 @@ class V6Engine:
                 snap = {"cid": j["cid"], "time": self.now_ms(), "qty": str(abs(amt)),
                         "stop": str(stop["stop_price"]) if stop else None, "legs": legs}
                 self.protection_snapshot[sym] = snap
-            if self.line is not None and j and sym in self._external_symbols:
-                continue
             if self.in_manual(sym):                             # manual mode: no bot order on this coin at all
                 self._manual_tick(sym, amt, orders)
                 continue
@@ -3602,19 +3644,19 @@ class V6Engine:
             if amt == 0:
                 if self.line is not None and not orders and not j:
                     self._bundle_sent.pop(sym, None)
-                u = self.st["unknown"].pop(sym, None)
+                u = self._release_unknown(sym)
                 if u is not None:                               # TA R4: resolved by hand (or its stop fired)
                     self.save()
                     self.notify(f"✅ 기록 없는 포지션 해소 — {sym} {u.get('amt')} 거래소에서 0 · 이 코인 신규 진입 재개", kind="recovery")
                 self.protection_snapshot.pop(sym, None)
                 self._logged_protection.pop(sym, None)
-                failed = self._clean_reducing(sym, orders)
                 foreign = []
                 for o in orders:
                     if not (o["close_position"] or o["reduce_only"]) and str(o["client_id"]).startswith(self.cfg.cid_prefix):
                         mismatch.append(f"{sym} 예상 밖 진입 주문 {o['client_id']}")
-                    elif not str(o["client_id"]).startswith(self.cfg.cid_prefix) and (o["close_position"] or o["reduce_only"]):
+                    elif (o["close_position"] or o["reduce_only"]) and not self._bundle_client_id(sym, o["client_id"]):
                         foreign.append(o)                            # TA R3/R4: alert only for reducing (SL/TP) orders; never cancelled
+                failed = self._clean_reducing(sym, orders)
                 self._residual_watch(sym, failed, foreign)
                 if f"{MARGIN}:{sym}" in self.blocks:
                     self.ensure_isolated(sym)
@@ -3635,7 +3677,7 @@ class V6Engine:
                     self._cancel_quiet(sym, o)
                 continue
             if sym in self.st["unknown"]:                    # adopted into the state file by ops meanwhile
-                self.st["unknown"].pop(sym, None)
+                self._release_unknown(sym)
                 self.save()
             if (amt > 0) != (int(j.get("side", 1)) > 0):
                 mismatch.append(f"{sym} 방향 불일치 로컬 {j.get('side', 1)} / 거래소 {amt}")
@@ -3719,7 +3761,7 @@ class V6Engine:
                 if not (o["close_position"] or o["reduce_only"]):
                     mismatch.append(f"{sym} 예상 밖 주문 {o['type']} {o['client_id']}")
                 elif (prot and (prot["close_position"] or prot is mine) and o["reduce_only"] and (o["type"] or "").startswith("STOP")
-                      and (not o["close_position"] or prot is mine) and str(o["client_id"]).startswith(self.cfg.cid_prefix)):
+                      and (not o["close_position"] or prot is mine) and self._is_own_reducing(o)):
                     self._cancel_quiet(sym, o)                   # leftover pre-arm / old stop, the bot's stop is live
             if prot and j.get("tp") and not j.get("closing"):
                 self._manage_tps(sym, j, amt, orders, mk)
@@ -3747,6 +3789,16 @@ class V6Engine:
         self.save()
         self.check_ledger()
         self.check_halts()
+
+    def _release_unknown(self, sym):
+        u = self.st["unknown"].pop(sym, None)
+        if self.line is not None and u and u.get("stop_seq") and "detected_ms" in u:
+            # Only IDs derivable from our placement journal. stop_cid may instead name a user's existing stop.
+            base = f"{self.cfg.cid_prefix}{sym.removesuffix('USDT')}u{int(u['detected_ms']) // 1000}s"
+            watch = self.meta.setdefault("cleanup_due", {})
+            ids = {f"{base}{i}{suffix}" for i in range(int(u["stop_seq"])) for suffix in ("", "b")}
+            watch[sym] = sorted(ids.union(watch.get(sym, ())))
+        return u
 
     def _unknown_position(self, sym, p, orders, mark):
         """TA R4: exchange position that is NOT in the state file (opened by hand, or the state file was lost).
@@ -3859,7 +3911,7 @@ class V6Engine:
         if left is None:
             return                                          # missing row is not a confirmed flat
         if left == 0:
-            self.st["unknown"].pop(sym, None)
+            self._release_unknown(sym)
             self.save()
             self.alert(f"기록 없는 포지션 최후 수단 정리 완료 — {sym}", f"{amt} → 0 · 손절이 계속 거부되어 시장가로 정리함")
         else:

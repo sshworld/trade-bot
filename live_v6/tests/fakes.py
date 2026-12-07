@@ -119,9 +119,12 @@ class FakeExchange:
     def user_trades(self, s, start_ms):
         return [f for f in self.fills if f["symbol"] == s and f["time"] >= start_ms]
 
-    def income(self, s, typ, start_ms):
-        return [r for r in self.incomes if (s is None or r["symbol"] == s) and (typ is None or r["type"] == typ)
+    def income(self, s, typ, start_ms, *, require_complete=False):
+        rows = [r for r in self.incomes if (s is None or r["symbol"] == s) and (typ is None or r["type"] == typ)
                 and r["time"] >= start_ms]
+        if require_complete and len(rows) >= 1000:
+            raise ExchangeUnavailable("incomplete income history")
+        return rows
 
     # writes
     def set_margin_type(self, s, mt="ISOLATED"):

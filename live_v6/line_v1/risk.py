@@ -9,8 +9,17 @@ def day_start(now):
     return (now + KST) // DAY_MS * DAY_MS - KST
 
 
-def day_check(state, now, equity, transfers):
-    """Keep the day's saved observation, or anchor equity and transfers at its first account read."""
+def has_midnight_base(state, start):
+    try:
+        base = D(state.get("base", 0))
+        return (state.get("start") == start and state.get("observed_ms", start) == start
+                and base.is_finite() and base > 0 and D(state.get("transfers", 0)).is_finite())
+    except (ValueError, TypeError, ArithmeticError):
+        return False
+
+
+def day_check(state, now, equity, transfers, *, midnight=None):
+    """Only a verified boundary observation or reconstruction can establish the day's equity."""
     start = day_start(now)
     if state.get("start") != start:
         state.clear()
@@ -18,18 +27,90 @@ def day_check(state, now, equity, transfers):
     equity, transfers = D(equity), D(transfers)
     if not equity.is_finite() or not transfers.is_finite():
         return False
-    try:
-        base, prior_transfers = D(state.get("base", 0)), D(state.get("transfers", 0))
-    except ArithmeticError:
-        base, prior_transfers = D(0), D(0)
-    if not base.is_finite() or base <= 0 or not prior_transfers.is_finite():
-        if equity <= 0:
+    if not has_midnight_base(state, start):
+        # Older journals can contain the time of a first, midday read. Preserve the day's halt.
+        for k in ("base", "transfers", "observed_ms", "base_source"):
+            state.pop(k, None)
+        if midnight is None and now == start:
+            midnight = (equity, transfers, "snapshot")
+        if midnight is None:
             return False
-        base, prior_transfers = equity, transfers
-        state.update(base=str(base), transfers=str(prior_transfers), observed_ms=now)
-    if equity - (transfers - prior_transfers) <= base * D(".90"):
+        base, included_transfers, source = midnight
+        if not base.is_finite() or base <= 0 or not included_transfers.is_finite():
+            return False
+        state.update(base=str(base), transfers=str(included_transfers), observed_ms=start, base_source=source)
+    if equity - (transfers - D(state.get("transfers", 0))) <= D(state["base"]) * D(".90"):
         state["halted"] = True
     return not state.get("halted", False)
+
+
+def _midnight_upnl(ex, sym, start, observed, position, entry, realised, traded):
+    qty, changed = position
+    cost = qty * entry
+    if changed > observed or (qty and entry <= 0):
+        return None
+    if changed >= start or traded:
+        fills = ex.line_trades(sym, start, None)
+        if not fills:
+            return None
+        ids = set()
+        booked = D(0)
+        for f in fills:
+            key, side = str(f["trade_id"]), f["side"]
+            size, px, pnl = D(f["qty"]), D(f["price"]), D(f["realized_pnl"])
+            if (not start <= f["time"] <= observed or not key.isdigit() or key in ids or side not in ("BUY", "SELL")
+                    or not all(x.is_finite() for x in (size, px, pnl)) or size <= 0 or px <= 0):
+                return None
+            ids.add(key)
+            signed = size if side == "BUY" else -size
+            qty -= signed
+            cost -= signed * px + pnl
+            booked += pnl
+        if booked != realised:
+            return None
+    if not qty:
+        return D(0)
+    if cost / qty <= 0:
+        return None
+    # Signed cost also works for shorts. Only the MARK open of the exact boundary minute is admissible.
+    return qty * ex.line_midnight_mark(sym, start) - cost
+
+
+def reconstruct_midnight(ex, account, observed):
+    """Reverse wallet income and the signed position cost for each USDT contract at the KST boundary."""
+    start = day_start(observed)
+    positions = account.get("position_updates")
+    if not positions or not account.get("exposure_confirmed"):
+        return None
+    rows = ex.income(None, None, start, require_complete=True)
+    if len(rows) >= 1000:
+        return None
+    base, cashflow = D(account["wallet"]), D(0)
+    seen, traded, realised = set(), set(), {}
+    for row in rows:
+        amount, key, sym = D(row["amount"]), (row["type"], row["tran_id"]), row.get("symbol")
+        if not start <= row["time"] <= observed or not amount.is_finite() or not key[1] or key in seen:
+            return None
+        seen.add(key)
+        base -= amount
+        if row["type"] == "TRANSFER":
+            cashflow += amount
+        if row["type"] in ("REALIZED_PNL", "COMMISSION", "INSURANCE_CLEAR"):
+            traded.add(sym)
+        if row["type"] == "REALIZED_PNL":
+            realised[sym] = realised.get(sym, D(0)) + amount
+    if traded - positions.keys():
+        return None
+    for sym, position in positions.items():
+        entry = account["mark_exposure"][sym][1] if position[0] else D(0)
+        pnl = _midnight_upnl(ex, sym, start, observed, position, entry, realised.get(sym, D(0)), sym in traded)
+        if pnl is None:
+            return None
+        base += pnl
+    verify = ex.account()
+    if verify.get("position_updates") != positions or verify["wallet"] != account["wallet"]:
+        return None
+    return base, cashflow
 
 
 def size_order(sym, plan, policy, info, account, row, mark, quote, brackets, risk_used, margin_pending):
