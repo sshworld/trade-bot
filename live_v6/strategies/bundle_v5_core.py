@@ -30,9 +30,12 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
+from decimal import Decimal
+
+from . import bundle_v5_avwap as V
 
 KST_DAY_OFFSET = 900            # 00:00 KST = 15:00 UTC = minute 900 of the UTC day
-GN = ("M", "D", "R", "H", "B")   # B (g = 4) is the breakdown short sleeve: no IV weight, sized by Book.b_risk_pct
+GN = ("M", "D", "R", "H", "B", "V")   # B and V have their own fixed fractions
 H_EXIT_V2 = "h_exit_v2"
 H_EXIT_V2_TERMS = {"name": H_EXIT_V2, "tp1_r": 1.0, "tp1_frac": .25, "tp2_r": 5.0}
 # R longs (2026-11-25, push_1pct/r2_sizing): p179 E3 keeps the whole qty on the 2.5 ATR trail - its edge is the >5R tail
@@ -71,7 +74,7 @@ def fixed_fraction_weights(risk_pct) -> tuple:
         raise ValueError(f"risk_pct must be four finite numbers >= 0 (M, D, R, H): {risk_pct!r}")
     return tuple((x / 100) / (b * FIXED_RISK_MULT) for x, b in zip(r, BASE_RISK))
 EXIT_REASON = {1: "stop", 2: "take_profit", 3: "time", 4: "period_end"}
-HOLD_MIN = {0: 4320, 2: 2880, 3: 10080, 4: 4320}   # D: until meta `last` (24 h or settlement − 30 min)
+HOLD_MIN = {0: 4320, 2: 2880, 3: 10080, 4: 4320, 5: V.HOLD}   # D: until meta `last`
 
 
 def _floor(x):
@@ -123,7 +126,7 @@ class Book:
     def __init__(self, fee=1.0, capital=106.0, weights=None, regime=None, state=None, end=None,
                  margin="sleeve", risk_mult=None, h_exit_policy=None, exchange_exits=False,
                  r_exit_policy=None, r_long_only=False, r_notional_cap=None, m_short_only=False, m_exit_policy=None,
-                 b_risk_pct=0.0, b_notional_cap=None, b_exit_policy=None):
+                 b_risk_pct=0.0, b_notional_cap=None, b_exit_policy=None, v_risk_pct=0.0):
         self.fee = float(fee)
         self.weights = weights            # i → (wM, wD, wR, wH)
         self.regime = regime              # i → V5 score (−5 … +5)
@@ -140,6 +143,7 @@ class Book:
         self.b_risk_pct = float(b_risk_pct)        # % of the wallet a B short risks to its planned stop; 0 = B off
         self.b_notional_cap = None if b_notional_cap is None else float(b_notional_cap)   # × wallet, per symbol
         self.b_exit_policy = b_exit_policy
+        self.v_risk_pct = v_risk_pct
         self.exchange_exits = exchange_exits
         self.risk_mult = RISK_MULT if risk_mult is None else float(risk_mult)
         if state:
@@ -167,7 +171,7 @@ class Book:
         d = {k: v for k, v in self.__dict__.items()
              if k not in ("weights", "regime", "fee", "end", "margin", "risk_mult", "h_exit_policy", "exchange_exits",
                           "r_exit_policy", "r_long_only", "r_notional_cap", "m_short_only", "m_exit_policy",
-                          "b_risk_pct", "b_notional_cap", "b_exit_policy")}
+                          "b_risk_pct", "b_notional_cap", "b_exit_policy", "v_risk_pct")}
         d["slots"] = [dict(s, c=s["c"].to_dict() if s["c"] is not None else None) for s in self.slots]
         return d
 
@@ -190,6 +194,27 @@ class Book:
 
     def positions(self):
         return [(k, s) for k, s in enumerate(self.slots) if s["c"] is not None]
+
+    def fill_v(self, c, minute, qty, price):
+        """Book actual cumulative maker fills. A quote reserves capacity without booking a position or fee."""
+        filled = self.__dict__.setdefault("v_filled", {})
+        filled[c.sym] = max(c.info["confirmed"], filled.get(c.sym, -1))
+        for _, s in self.positions():
+            if s["c"].cid == c.cid:
+                if qty > s["iq"]:
+                    s.update(q=s["q"] + qty - s["iq"], iq=qty, ep=price, dist=abs(price - c.sl))
+                return
+        if any(s["c"].sym == c.sym for _, s in self.positions()):
+            return  # live journal owns protection; retry model synchronization after the conflicting slot is freed
+        slot = next((s for s in reversed(self.slots) if s["c"] is None), None)
+        if slot is None:
+            return
+        c.i, c.last = minute, minute + V.HOLD
+        fee = 0. if self.exchange_exits else qty * price * .0002 * self.fee
+        self.wallet -= fee
+        slot.update(c=c, q=qty, iq=qty, ep=price, sl=c.sl, best=price, dist=abs(price - c.sl),
+                    pnl=-fee, fees=fee, protected=True, h_exit={"name": V.EXIT_POLICY, "tp_px": c.tp})
+        self.audit["entries"] += 1
 
     # ── first half of minute i: funding, owner guards, entries (minute-open data only) ──
     def open_minute(self, i, rows, cands):
@@ -241,6 +266,7 @@ class Book:
                 acts.append(dict(type="daily_halt", i=i, equity=eventeq, base=self.base))
             self.halt = True
         fee = self.fee
+        v_reservations = []
         for c in cands:
             assert c.i == i, (c.cid, c.i, i)
             g = c.g
@@ -250,7 +276,7 @@ class Book:
             step = c.step
             tick = c.tick
             wg = w[g] if g < 4 else 0.     # B has no weight: Book.b_risk_pct sizes it
-            if (self.b_risk_pct if g == 4 else wg) == 0:
+            if (self.v_risk_pct if g == 5 else self.b_risk_pct if g == 4 else wg) == 0:
                 self._skip(g, "disabled")
                 acts.append(dict(type="skip", i=i, cand=c, reason="disabled"))
                 continue
@@ -266,8 +292,8 @@ class Book:
                 self._skip(g, "halt")
                 acts.append(dict(type="skip", i=i, cand=c, reason="owner_halt"))
                 continue
-            count = 0
-            used = 0.
+            count = sum(side == sd for side, _ in v_reservations) if g == 5 else 0
+            used = sum(margin for _, margin in v_reservations)
             sused = 0.
             gross = 0.
             slot = -1
@@ -281,34 +307,46 @@ class Book:
                 used += s["q"] * s["ep"] / old.L
                 if old.sym == sym:
                     conflict = True
-                if old.g == g:
+                if (old.sd == sd if g == 5 else old.g == g):
                     count += 1
+                if old.g == g:
                     sused += s["q"] * s["ep"] / L
                     gross += s["q"] * rows(old, i)[4]
             cap = 1 if g in (1, 3) else 2
-            if conflict or count >= cap or slot < 0 or (g == 2 and i - self.lastclose.get(f"{g}:{sym}", -10000000) < 60):
+            full = slot < 0 or (v_reservations and len(self.positions()) + len(v_reservations) >= SLOTS)
+            if conflict or count >= cap or full or (g == 2 and i - self.lastclose.get(f"{g}:{sym}", -10000000) < 60):
                 self._skip(g, "slot")
                 acts.append(dict(type="skip", i=i, cand=c, reason="conflict" if conflict else "cooldown" if (
                     g == 2 and count < cap and slot >= 0) else "slots"))
                 continue
-            a = rows(c, i)
+            a = rows(c, i) if g != 5 or not self.exchange_exits else None
             sleeve_capital = self.wallet * wg
             capital = sleeve_capital * self.risk_mult
             eqcap = eventeq * wg * self.risk_mult
             avail = max(0., min(self.wallet, eventeq) - used)
             sav = avail if self.margin == "pooled" or g == 4 else max(0., min(self.wallet, eventeq) * wg - sused)
-            reg = self.regime(i)
-            side_factor = 1. + .25 * sd * reg / 5. if g != 4 else 1.   # B: the research sized without the V5 factor
+            reg = self.regime(i) if g != 5 else 0.
+            side_factor = 1. + .25 * sd * reg / 5. if g < 4 else 1.
             totalcap = self.risk_mult * max(0., min(self.wallet, eventeq)) * (.06 * w[0] + .02 * w[1] + .02 * w[2] + .05 * w[3])
             heldrisk = 0.
             for k in range(SLOTS):
                 s = self.slots[k]
-                if s["c"] is not None and s["c"].g != 4:   # B risk is outside the M/D/R/H total (its own b_risk_pct)
+                if s["c"] is not None and s["c"].g < 4:
                     heldrisk += s["q"] * s["dist"]
             remaining = max(0., totalcap - heldrisk)
             e = c.e
             st = c.sl
-            if g == 4:
+            if g == 5:
+                d = sd * (e - st)
+                lp = e * (1 - sd / L) / (1 - sd * .005)
+                buffer = sd * (e - lp) / (2 * d) if d > 0 else 0.
+                # Decimal lot flooring here and again against the live wallet and executable quote in the engine.
+                unit = Decimal(str(step))
+                distance = int(sd) * (Decimal(str(e)) - Decimal(str(st)))
+                risk = Decimal(str(self.wallet)) * Decimal(str(self.v_risk_pct)) / 100
+                quantity = float((risk / distance // unit) * unit) if distance > 0 else 0.
+                remaining = math.inf
+            elif g == 4:
                 # breakdown_design PLAN 3 (combo.py W2.size): quantity fixed when the market order is sent, on the close
                 # of the confirming minute `ref`: min(wallet × risk ÷ (stop − ref), cap × wallet ÷ ref), each symbol its
                 # own cap. Liquidation buffer as M (same leverage and maintenance model).
@@ -373,7 +411,7 @@ class Book:
                 self._skip(g, "liq_buffer")
                 acts.append(dict(type="skip", i=i, cand=c, reason="liq_buffer"))
                 continue
-            if quantity < c.minq or quantity * a[0] * .98 < c.minn:
+            if quantity < c.minq or quantity * (e if g == 5 else a[0] * .98) < c.minn:
                 self._skip(g, "min_order")
                 acts.append(dict(type="skip", i=i, cand=c, reason="min_order", qty=quantity))
                 continue
@@ -382,6 +420,16 @@ class Book:
             if margin_need > min(avail, sav) * .9:
                 self._skip(g, "margin")
                 acts.append(dict(type="skip", i=i, cand=c, reason="margin"))
+                continue
+            if g == 5:
+                if not self.exchange_exits:
+                    if sd * (a[0] - e) <= 0:
+                        acts.append(dict(type="skip", i=i, cand=c, reason="postonly_rejected"))
+                        continue
+                    self.__dict__.setdefault("v_pending", {})[sym] = (c.to_dict(), quantity)
+                v_reservations.append((sd, margin_need))
+                acts.append(dict(type="v_quote", i=i, cand=c, qty=quantity, entry=e, stop=st, lev=L,
+                                 h_exit={"name": V.EXIT_POLICY, "tp_px": c.tp}))
                 continue
             s = self.slots[slot]
             if g == 3 and self.h_exit_policy == H_EXIT_V2:
@@ -498,6 +546,20 @@ class Book:
         acts = []
         fee = self.fee
         hi = self.end
+        for raw_c, qty in self.__dict__.pop("v_pending", {}).values():
+            c = Cand.from_dict(raw_c)
+            if not self.v_risk_pct or c.i != i:
+                continue
+            a = rows(c, i)
+            through = c.e - a[2] if c.sd > 0 else a[1] - c.e
+            if through >= max(c.tick, c.e * .0001) - c.tick * 1e-8:
+                self.fill_v(c, i, qty, c.e)
+                acts.append(dict(type="enter", i=i, cand=c, qty=qty, entry=c.e, stop=c.sl, lev=c.L,
+                                 fee=qty * c.e * .0002 * fee, wallet=self.wallet, regime=0., side_factor=1.,
+                                 liq=c.e * (1 - c.sd / c.L) / (1 - c.sd * .005)))
+            elif through >= 0:
+                consumed = self.__dict__.setdefault("v_filled", {})
+                consumed[c.sym] = max(consumed.get(c.sym, -1), c.info["confirmed"])
         for k in range(SLOTS):
             s = self.slots[k]
             c = s["c"]
@@ -505,13 +567,15 @@ class Book:
                 continue
             opened = c.i
             g = c.g
+            if g == 5 and self.exchange_exits:
+                continue  # exchange stop, limit TP and the engine's fill-timestamp deadline own live exits
             sd = c.sd
             L = c.L
             tick = c.tick
             a = rows(c, i)
             reason = 0
             raw = 0.
-            mm = .005 if g in (0, 4) else .02 + .0005 * fee if g == 1 else .01 if g == 2 else .006
+            mm = .005 if g in (0, 4, 5) else .02 + .0005 * fee if g == 1 else .01 if g == 2 else .006
             collateral = s["ep"] / L
             lp = (s["ep"] - sd * collateral) / (1 - sd * mm)
             if g == 3:
@@ -526,15 +590,26 @@ class Book:
                   or (g == 3 and i - opened >= 10080)):
                 raw = a[3] if last_minute else a[0]
                 reason = 3
-            elif last_minute:
+            elif last_minute and g != 5:
                 raw = a[3]
                 reason = 4
             old = s["sl"]  # report the effective stop change even when TP1 alone raises it
-            if not reason and not self.exchange_exits and "h_exit" in s:
+            if not reason and not self.exchange_exits and g == 5:
+                if i > opened and (a[1] >= c.tp if sd > 0 else a[2] <= c.tp):
+                    raw, reason = c.tp, 2
+            elif not reason and not self.exchange_exits and "h_exit" in s:
                 target = self._paper_h_tps(s, a, i, acts)
                 if target is not None:
                     raw, reason = target, 2
-            if reason == 0:
+            exit_i = i
+            if g == 5 and not reason:
+                # The driver sends close_minute(i)'s actions at the OPEN of i+1. Honour intrabar
+                # protection for the entire final held minute, then send the time exit at 72h.
+                if i + 1 >= c.last:
+                    raw, reason, exit_i = a[3], 3, i + 1
+                elif last_minute:
+                    raw, reason = a[3], 4
+            if reason == 0 and g != 5:
                 am = 3. if g != 2 else 2.5
                 if g == 0:
                     s["best"] = max(s["best"], a[5]) if sd > 0 else min(s["best"], a[6])
@@ -567,7 +642,7 @@ class Book:
                 if s["sl"] != old:
                     acts.append(dict(type="stop", i=i, cand=c, stop=s["sl"], old=old, best=s["best"], atr=a[9]))
             if reason:
-                xp = raw * (1 - sd * .0002)
+                xp = raw if g == 5 and reason == 2 else raw * (1 - sd * .0002)
                 if g == 1:
                     xp = raw * (1 + .0022 + (.01 if a[10] <= 0 else min(.01, .01 * s["q"] * raw / a[10])))
                 if s["q"] > 0:
@@ -576,7 +651,7 @@ class Book:
                     self.wallet += cash
                     s["pnl"] += cash
                     s["fees"] += cost
-                trade = dict(cand=c, g=g, entry_i=opened, exit_i=i, side=sd, entry=s["ep"], qty=s["iq"], risk_distance=s["dist"],
+                trade = dict(cand=c, g=g, entry_i=opened, exit_i=exit_i, side=sd, entry=s["ep"], qty=s["iq"], risk_distance=s["dist"],
                              net_pnl=s["pnl"], net_R=s["pnl"] / (s["iq"] * s["dist"]), fees=s["fees"], funding=s["fundp"],
                              exit_reason=reason, exit_price=xp, final_stop=s["sl"], liquidation_price=lp,
                              initial_margin=s["iq"] * s["ep"] / L, raw_exit=raw)
@@ -585,10 +660,10 @@ class Book:
                     undo = self.__dict__.setdefault("b_undo", {}).setdefault(c.sym, [])
                     undo.append([c.cid, self.lastclose.get(f"{g}:{c.sym}"), s["pnl"]])
                     del undo[:-8]
-                self.lastclose[f"{g}:{c.sym}"] = i
+                self.lastclose[f"{g}:{c.sym}"] = exit_i
                 self.slots[k] = _slot()
                 self.audit["exits"] += 1
-                acts.append(dict(type="exit", i=i, cand=c, reason=EXIT_REASON[reason], price=xp, trade=trade, wallet=self.wallet))
+                acts.append(dict(type="exit", i=exit_i, cand=c, reason=EXIT_REASON[reason], price=xp, trade=trade, wallet=self.wallet))
                 self.peak = max(self.peak, self.wallet)
                 if self._guard(i):
                     acts.append(dict(type="peak_halt", i=i, wallet=self.wallet, peak=self.peak))
@@ -667,6 +742,8 @@ class Book:
     def sync_wallet(self, wallet):
         """LIVE mode only: realised wallet from the exchange replaces the book's (sizing uses the real account)."""
         self.wallet = float(wallet)
+        if self.v_risk_pct and self.exchange_exits and self.lo is None:
+            self.capital = self.peak = self.base = self.prev_eq = self.eventeq = self.wallet
 
 
 def _load(st: dict) -> dict:

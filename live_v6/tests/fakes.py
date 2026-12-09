@@ -104,11 +104,16 @@ class FakeExchange:
     def open_orders(self, s):
         return [dict(o) for o in self.algos.values() if o["symbol"] == s] + [
             {"kind": "std", "id": o["id"], "client_id": o["client_id"], "symbol": s, "type": "LIMIT", "side": o["side"],
-             "stop_price": Decimal(0), "close_position": False, "reduce_only": False}
+             "stop_price": Decimal(0), "close_position": False, "reduce_only": o.get("reduce_only", False),
+             **({"price": o["price"], "qty": o["orig_qty"], "executed_qty": o["executed_qty"],
+                 "time_in_force": o.get("time_in_force")} if o.get("reduce_only") or o["client_id"].endswith("vL0") else {})}
             for o in self.orders.values() if o["symbol"] == s and o["status"] in ("NEW", "PARTIALLY_FILLED")]
 
     def get_order(self, s, cid):
         return dict(self.orders[cid]) if cid in self.orders else None
+
+    def get_order_by_id(self, s, oid):
+        return next((dict(o) for o in self.orders.values() if o["id"] == str(oid) and o["symbol"] == s), None)
 
     def algo_order(self, s, cid):
         return dict(self.algo_hist[cid]) if cid in self.algo_hist else None
@@ -116,7 +121,7 @@ class FakeExchange:
     def _algo_end(self, o, status, oid=None, q=Decimal(0), px=Decimal(0)):
         self.algo_hist[o["client_id"]] = {"status": status, "order_id": oid, "executed_qty": q, "avg_price": px}
 
-    def user_trades(self, s, start_ms):
+    def user_trades(self, s, start_ms, *, complete=False):
         return [f for f in self.fills if f["symbol"] == s and f["time"] >= start_ms]
 
     def income(self, s, typ, start_ms):
@@ -238,7 +243,8 @@ class FakeExchange:
             self._algo_end(o, "CANCELED")
             return
         for x in self.orders.values():                    # resting LIMIT entry
-            if x["id"] == o["id"] and x["status"] in ("NEW", "PARTIALLY_FILLED"):
+            matches = x["id"] == o["id"] if o.get("id") else x["client_id"] == o.get("client_id")
+            if x["symbol"] == s and matches and x["status"] in ("NEW", "PARTIALLY_FILLED"):
                 x["status"] = "CANCELED"
 
     def limit_postonly(self, s, side, qty, price, cid):
@@ -257,7 +263,17 @@ class FakeExchange:
         self.accepted[cid] = self.accepted.get(cid, 0) + 1
         self.orders[cid] = {"id": oid, "client_id": cid, "status": "NEW", "avg_price": Decimal(0), "executed_qty": Decimal(0),
                             "orig_qty": Decimal(qty), "update_time": 0, "symbol": s, "side": side, "reduce_only": False,
-                            "price": price, "type": "LIMIT"}
+                            "price": price, "type": "LIMIT", "time_in_force": "GTX"}
+        return dict(self.orders[cid])
+
+    def limit_gtc(self, s, side, qty, price, cid, reduce_only=False):
+        assert reduce_only and self.pos[s]["amt"] * (1 if side == "SELL" else -1) > 0
+        if cid in self.orders:
+            raise OrderRejected(-4116, "ClientOrderId is duplicated.")
+        self.orders[cid] = dict(id=str(next(self._id)), client_id=cid, status="NEW", avg_price=Decimal(0),
+                                executed_qty=Decimal(0), orig_qty=Decimal(qty), update_time=0, symbol=s,
+                                side=side, reduce_only=True, price=Decimal(price), type="LIMIT")
+        self.accepted[cid] = self.accepted.get(cid, 0) + 1
         return dict(self.orders[cid])
 
     def fill_limit(self, cid, q):
@@ -268,7 +284,10 @@ class FakeExchange:
         s, px = o["symbol"], o["price"]
         signed = q if o["side"] == "BUY" else -q
         p = self.pos.get(s)
-        if p is None:
+        if o["reduce_only"]:
+            assert p and p["amt"] * signed < 0 and abs(signed) <= abs(p["amt"])
+            self._fill(s, signed, px, o["id"])
+        elif p is None:
             self._fill(s, signed, px, o["id"])
         else:                                             # same-side add of the same entry order (averaging allowed)
             fee = q * px * Decimal("0.0005")

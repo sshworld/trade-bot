@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -90,10 +91,21 @@ def guard_url(base_url: str) -> str:
     raise MainnetForbidden(f"refusing base URL {base_url!r} (only {TESTNET_URL} unless mainnet is explicitly acknowledged)")
 
 
-def _norm_order(o: dict) -> dict:
-    return {"id": str(o.get("orderId")), "client_id": o.get("clientOrderId", ""), "status": o.get("status"),
-            "avg_price": Decimal(str(o.get("avgPrice") or 0)), "executed_qty": Decimal(str(o.get("executedQty") or 0)),
-            "orig_qty": Decimal(str(o.get("origQty") or 0)), "update_time": int(o.get("updateTime") or 0)}
+def _optional_decimal(value):
+    return None if value in (None, "") else Decimal(str(value))
+
+
+_V_ORDER_ID = re.compile(r"\d+v(?:L0|t1(?:r\d+)?|x\d+)$")
+
+
+def _norm_order(o: dict, *, v=False) -> dict:
+    # Keep optional fields unknown on V orders. Legacy callers retain their original response shape.
+    def number(key):
+        return _optional_decimal(o.get(key)) if v else Decimal(str(o.get(key) or 0))
+    return {"id": None if v and o.get("orderId") is None else str(o.get("orderId")),
+            "client_id": o.get("clientOrderId", ""), "status": o.get("status"),
+            "avg_price": number("avgPrice"), "executed_qty": number("executedQty"), "orig_qty": number("origQty"),
+            "update_time": None if v and o.get("updateTime") in (None, "") else int(o.get("updateTime") or 0)}
 
 
 def _norm_algo(o: dict) -> dict:
@@ -107,6 +119,7 @@ def _norm_algo(o: dict) -> dict:
 
 class BinanceREST:
     line = None
+    v_account_events = False
 
     def __init__(self, base_url: str, api_key: str, api_secret: str, timeout: float = 10.0,
                  transport: httpx.BaseTransport | None = None):
@@ -270,6 +283,10 @@ class BinanceREST:
                 if self.line is not None:
                     account["equity_confirmed"] = a.get("marginBalance") not in (None, "")
                     self._line_exposure(account, d.get("positions"))
+                if self.v_account_events:
+                    account["position_upnl"] = {p["symbol"]: Decimal(p["unrealizedProfit"])
+                                                for p in d.get("positions", []) if p.get("symbol", "").endswith("USDT")
+                                                and p.get("unrealizedProfit") not in (None, "")}
                 return account
         raise ExchangeError("no USDT asset in account")
 
@@ -351,14 +368,26 @@ class BinanceREST:
             algo = algo.get("orders")
         if not isinstance(std, list) or not isinstance(algo, list):
             raise ExchangeError(f"open_orders: incomplete order snapshot for {symbol}")
-        out = [{"kind": "std", "id": str(o["orderId"]), "client_id": o.get("clientOrderId", ""), "symbol": symbol,
-                "type": o.get("type"), "side": o.get("side"), "stop_price": Decimal(str(o.get("stopPrice") or 0)),
-                "qty": Decimal(str(o.get("origQty") or 0)),
-                "close_position": str(o.get("closePosition")).lower() == "true",
-                "reduce_only": str(o.get("reduceOnly")).lower() == "true"} for o in std]
+        out = []
+        for o in std:
+            client = o.get("clientOrderId", "")
+            reducing = str(o.get("reduceOnly")).lower() == "true"
+            order = {"kind": "std", "id": str(o["orderId"]), "client_id": client, "symbol": symbol,
+                     "type": o.get("type"), "side": o.get("side"), "stop_price": Decimal(str(o.get("stopPrice") or 0)),
+                     "close_position": str(o.get("closePosition")).lower() == "true", "reduce_only": reducing}
+            if _V_ORDER_ID.search(client or ""):
+                order.update(qty=_optional_decimal(o.get("origQty")), price=_optional_decimal(o.get("price")),
+                             executed_qty=_optional_decimal(o.get("executedQty")), time_in_force=o.get("timeInForce"))
+            else:
+                order["qty"] = Decimal(str(o.get("origQty") or 0))
+                if order["type"] == "LIMIT" and reducing:
+                    order.update(price=Decimal(str(o["price"])), executed_qty=Decimal(str(o.get("executedQty") or 0)))
+            out.append(order)
         return out + [_norm_algo(o) for o in algo]
 
-    def user_trades(self, symbol, start_ms) -> list[dict]:
+    def user_trades(self, symbol, start_ms, *, complete=False) -> list[dict]:
+        if complete:
+            return self._trade_pages(symbol, start_ms)
         rows = self._req("GET", "/fapi/v1/userTrades", {"symbol": symbol, "startTime": int(start_ms), "limit": 1000})
         return self._trades(rows)
 
@@ -369,7 +398,10 @@ class BinanceREST:
                  "realized_pnl": Decimal(r.get("realizedPnl", "0")), "time": int(r["time"])} for r in rows]
 
     def line_trades(self, symbol, start_ms, from_id=None):
-        """First page by time, then strictly increasing trade ID (several fills may share a millisecond)."""
+        return self._trade_pages(symbol, start_ms, from_id, line_fields=True)
+
+    def _trade_pages(self, symbol, start_ms, from_id=None, *, line_fields=False):
+        """First page by time, then by trade ID. A millisecond can contain more than one page."""
         until = int(self.clock() * 1000)
         result = []
         while start_ms <= until:
@@ -377,13 +409,26 @@ class BinanceREST:
             params = {"fromId": from_id} if from_id is not None else {"startTime": start_ms, "endTime": end}
             rows = self._req("GET", "/fapi/v1/userTrades", dict(params, symbol=symbol, limit=1000), critical=True)
             if not isinstance(rows, list):
-                raise ExchangeError("incomplete LINE trade page")
-            result.extend(dict(f, trade_id=str(r.get("id", "")), maker=r.get("maker"), commission_asset=r.get("commissionAsset"))
-                          for f, r in zip(self._trades(rows), rows))
+                raise ExchangeError("incomplete trade page")
+            try:
+                page = self._trades(rows)
+                if not line_fields and any(not r["trade_id"] or r["side"] not in ("BUY", "SELL")
+                                           or not r["qty"].is_finite() or r["qty"] <= 0
+                                           or not r["price"].is_finite() or r["price"] <= 0 for r in page):
+                    raise ExchangeError("incomplete V execution history")
+            except (KeyError, TypeError, ValueError, ArithmeticError) as e:
+                raise ExchangeError("unreadable trade page") from e
+            if line_fields:
+                for f, r in zip(page, rows):
+                    f.update(trade_id=str(r.get("id", "")), maker=r.get("maker"), commission_asset=r.get("commissionAsset"))
+            result.extend(page)
             if len(rows) == 1000:
-                next_id = int(rows[-1]["id"]) + 1
+                try:
+                    next_id = int(rows[-1]["id"]) + 1
+                except (KeyError, TypeError, ValueError) as e:
+                    raise ExchangeError("missing trade cursor") from e
                 if from_id is not None and next_id <= from_id:
-                    raise ExchangeError("LINE trade cursor did not advance")
+                    raise ExchangeError("trade cursor did not advance")
                 from_id = next_id
             elif from_id is not None or end == until:
                 break
@@ -420,10 +465,15 @@ class BinanceREST:
 
     # ── writes ──
     def _order(self, raw):
-        order = _norm_order(raw)
-        if self.line is not None:
+        client = raw.get("clientOrderId") or ""
+        v_order = bool(_V_ORDER_ID.search(client))
+        order = _norm_order(raw, v=v_order)
+        if self.line is not None or v_order:
             order.update(symbol=raw.get("symbol"), side=raw.get("side"), type=raw.get("type"),
                          reduce_only=str(raw.get("reduceOnly")).lower() == "true")
+        if v_order:
+            order.update(price=_optional_decimal(raw.get("price")), time_in_force=raw.get("timeInForce"),
+                         reduce_only={"true": True, "false": False}.get(str(raw.get("reduceOnly")).lower()))
         return order
 
     def set_margin_type(self, symbol, mt="ISOLATED"):
@@ -455,9 +505,12 @@ class BinanceREST:
              "price": fmt(price), "newClientOrderId": client_id, "newOrderRespType": "RESULT"}
         return self._order(self._req("POST", "/fapi/v1/order", p))
 
-    def limit_gtc(self, symbol, side, qty, price, client_id) -> dict:
+    def limit_gtc(self, symbol, side, qty, price, client_id, reduce_only=False) -> dict:
         p = {"symbol": symbol, "side": side, "type": "LIMIT", "timeInForce": "GTC", "quantity": fmt(qty),
              "price": fmt(price), "newClientOrderId": client_id, "newOrderRespType": "RESULT"}
+        if reduce_only:
+            p["reduceOnly"] = "true"
+            return self._order(self._req("POST", "/fapi/v1/order", p, critical=True))
         return self._order(self._req("POST", "/fapi/v1/order", p))
 
     def stop(self, symbol, side, trigger, client_id, qty=None) -> dict:
@@ -485,6 +538,12 @@ class BinanceREST:
             if e.code == -2013:
                 return None
             raise
+
+    def get_order_by_id(self, symbol, order_id):
+        raw = self._req("GET", "/fapi/v1/order", {"symbol": symbol, "orderId": order_id}, critical=True)
+        if raw.get("symbol") != symbol or str(raw.get("orderId")) != str(order_id) or not raw.get("clientOrderId"):
+            raise ExchangeError(f"{symbol} order identity unconfirmed")
+        return self._order(raw)
 
     def algo_order(self, symbol, client_id) -> dict | None:
         """Conditional (algo) order status by clientAlgoId and, once triggered, the resulting order's fill
@@ -515,7 +574,10 @@ class BinanceREST:
             if order.get("kind") == "algo":
                 self._req("DELETE", "/fapi/v1/algoOrder", {"symbol": symbol, "algoId": order["id"]}, critical=True)
             else:
-                self._req("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": order["id"]}, critical=True)
+                key = {"orderId": order["id"]} if order.get("id") else {"origClientOrderId": order["client_id"]}
+                raw = self._req("DELETE", "/fapi/v1/order", {"symbol": symbol, **key}, critical=True)
+                if order.get("client_id", "").endswith("vL0") and isinstance(raw, dict):
+                    return self._order(raw)
         except OrderRejected as e:
             if e.code not in (-2011, -2013):
                 raise
