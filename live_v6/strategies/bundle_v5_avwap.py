@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from sys import float_info
 
 from .base import DataNotReady
@@ -159,6 +159,15 @@ def sync_extreme(bounds, b, atr):
     elif not highs and (not down or l < down[0]):
         side = -1
     return (envelope(highs), envelope(lows)), side
+
+
+def v_floor_qty(qty, price, distance, step, min_qty, min_notional, wallet, floor_pct):
+    """Raise a V quantity under the exchange minimum to the smallest valid lot if that stop loss fits floor_pct."""
+    if floor_pct <= 0 or (qty >= min_qty and qty * price >= min_notional):
+        return qty
+    lots = (max(0, min_notional / price - min_qty) / step).to_integral_value(rounding=ROUND_CEILING)
+    lifted = min_qty + lots * step                    # LOT_SIZE: (qty − minQty) % stepSize == 0
+    return lifted if lifted * distance <= wallet * floor_pct / 100 else qty
 
 
 def candidate(sym, i, line, q, current, atr, tick):

@@ -126,7 +126,7 @@ class Book:
     def __init__(self, fee=1.0, capital=106.0, weights=None, regime=None, state=None, end=None,
                  margin="sleeve", risk_mult=None, h_exit_policy=None, exchange_exits=False,
                  r_exit_policy=None, r_long_only=False, r_notional_cap=None, m_short_only=False, m_exit_policy=None,
-                 b_risk_pct=0.0, b_notional_cap=None, b_exit_policy=None, v_risk_pct=0.0):
+                 b_risk_pct=0.0, b_notional_cap=None, b_exit_policy=None, v_risk_pct=0.0, v_floor_pct=0.0):
         self.fee = float(fee)
         self.weights = weights            # i → (wM, wD, wR, wH)
         self.regime = regime              # i → V5 score (−5 … +5)
@@ -144,6 +144,7 @@ class Book:
         self.b_notional_cap = None if b_notional_cap is None else float(b_notional_cap)   # × wallet, per symbol
         self.b_exit_policy = b_exit_policy
         self.v_risk_pct = v_risk_pct
+        self.v_floor_pct = v_floor_pct
         self.exchange_exits = exchange_exits
         self.risk_mult = RISK_MULT if risk_mult is None else float(risk_mult)
         if state:
@@ -171,7 +172,7 @@ class Book:
         d = {k: v for k, v in self.__dict__.items()
              if k not in ("weights", "regime", "fee", "end", "margin", "risk_mult", "h_exit_policy", "exchange_exits",
                           "r_exit_policy", "r_long_only", "r_notional_cap", "m_short_only", "m_exit_policy",
-                          "b_risk_pct", "b_notional_cap", "b_exit_policy", "v_risk_pct")}
+                          "b_risk_pct", "b_notional_cap", "b_exit_policy", "v_risk_pct", "v_floor_pct")}
         d["slots"] = [dict(s, c=s["c"].to_dict() if s["c"] is not None else None) for s in self.slots]
         return d
 
@@ -345,6 +346,10 @@ class Book:
                 distance = int(sd) * (Decimal(str(e)) - Decimal(str(st)))
                 risk = Decimal(str(self.wallet)) * Decimal(str(self.v_risk_pct)) / 100
                 quantity = float((risk / distance // unit) * unit) if distance > 0 else 0.
+                if distance > 0:
+                    quantity = float(V.v_floor_qty(Decimal(str(quantity)), Decimal(str(e)), distance, unit,
+                                                 Decimal(str(c.minq)), Decimal(str(c.minn)),
+                                                 Decimal(str(self.wallet)), Decimal(str(self.v_floor_pct))))
                 remaining = math.inf
             elif g == 4:
                 # breakdown_design PLAN 3 (combo.py W2.size): quantity fixed when the market order is sent, on the close
@@ -411,7 +416,12 @@ class Book:
                 self._skip(g, "liq_buffer")
                 acts.append(dict(type="skip", i=i, cand=c, reason="liq_buffer"))
                 continue
-            if quantity < c.minq or quantity * (e if g == 5 else a[0] * .98) < c.minn:
+            if g == 5:
+                exact = Decimal(str(quantity))
+                below = exact < Decimal(str(c.minq)) or exact * Decimal(str(e)) < Decimal(str(c.minn))
+            else:
+                below = quantity < c.minq or quantity * (a[0] * .98) < c.minn
+            if below:
                 self._skip(g, "min_order")
                 acts.append(dict(type="skip", i=i, cand=c, reason="min_order", qty=quantity))
                 continue

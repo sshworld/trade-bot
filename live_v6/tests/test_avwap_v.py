@@ -60,7 +60,13 @@ def test_release_profile_and_required_combinations():
     profile = Path(__file__).parents[1] / "deploy" / "ssanggeuli-live.env"
     env = dict(line.split("=", 1) for line in profile.read_text().splitlines())
     cfg = BundleConfig(**sizing_from_env(env))
-    assert (cfg.risk_pct, cfg.b_risk_pct, cfg.v_risk_pct, cfg.v_exit_policy) == ((0, 0, 0, 0), 0, .5, V.EXIT_POLICY)
+    assert (cfg.risk_pct, cfg.b_risk_pct, cfg.v_risk_pct, cfg.v_exit_policy) == ((0, 0, 0, 0), 0, 1, V.EXIT_POLICY)
+    assert cfg.v_floor_pct == 6                          # 2026-12-10: 성헌 "모든 종목 다 진입할 수 있게"
+    assert BundleConfig(**sizing_from_env({k: v for k, v in env.items() if k != "LIVE_V6_BUNDLE_V_FLOOR_PCT"})).v_floor_pct == 0
+    assert BundleConfig(**sizing_from_env(env | {"LIVE_V6_BUNDLE_V_FLOOR_PCT": ".5"})).v_floor_pct == .5
+    for val in ("-1", "nan", "x"):
+        with pytest.raises(ValueError):
+            BundleConfig(**sizing_from_env(env | {"LIVE_V6_BUNDLE_V_FLOOR_PCT": val}))
     assert BundleConfig(**sizing_from_env({})).v_risk_pct == 0
     assert cfg.v_dedicated_account                       # 2026-12-09: 성헌 승인, V 6종목 수동 거래 없음
     assert BundleConfig(**sizing_from_env(env | {"LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT": "1"})).v_dedicated_account

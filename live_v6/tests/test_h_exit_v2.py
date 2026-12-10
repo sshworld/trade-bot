@@ -55,7 +55,7 @@ def test_live_release_profile_applies_to_new_h_orders(monkeypatch):
                              "LIVE_V6_BUNDLE_R_NOTIONAL_CAP", "LIVE_V6_BUNDLE_R_EXIT_POLICY",
                              "LIVE_V6_BUNDLE_M_SHORT_ONLY", "LIVE_V6_BUNDLE_B_NOTIONAL_CAP",
                              "LIVE_V6_BUNDLE_V_EXIT_POLICY", "LIVE_V6_BUNDLE_MARGIN", "LIVE_V6_ENTRY_MODE",
-                             "LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT"}
+                             "LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT", "LIVE_V6_BUNDLE_V_FLOOR_PCT"}
     monkeypatch.setenv("LIVE_V6_BUNDLE_MARGIN", "pooled")
     monkeypatch.setenv("LIVE_V6_ENTRY_MODE", "market")
     for key, value in settings.items():
