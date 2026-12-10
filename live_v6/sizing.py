@@ -100,8 +100,12 @@ def precheck_order(rules: SymbolRules, brackets: list[dict], qty, ref, lev, stop
         if mark is None:
             return "filter_read_failed", "PERCENT_PRICE needs the mark price; not read"
         mark = D(mark)
-        if not (mark * rules.pct_down <= ref <= mark * rules.pct_up):
-            return "percent_price", f"entry price {ref} outside mark {mark}×[{rules.pct_down},{rules.pct_up}]"
+        if not (mark.is_finite() and mark > 0):
+            return "filter_read_failed", f"PERCENT_PRICE needs a positive mark price; got {mark}"
+        # Binance USDⓈ-M: BUY price ≤ mark × multiplierUp, SELL price ≥ mark × multiplierDown (one side each)
+        if (ref > mark * rules.pct_up) if side > 0 else (ref < mark * rules.pct_down):
+            bound = f"≤ {mark}×{rules.pct_up}" if side > 0 else f"≥ {mark}×{rules.pct_down}"
+            return "percent_price", f"{'buy' if side > 0 else 'sell'} price {ref} not {bound}"
     if stop_px <= 0 or stop_px % rules.tick_size != 0:
         return "tick", f"stop {stop_px} is not a multiple of tickSize {rules.tick_size}"
     cur = D(bid) if bid is not None else ref

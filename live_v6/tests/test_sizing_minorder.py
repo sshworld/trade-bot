@@ -39,7 +39,8 @@ def stop_for(s, ref, frac="0.03"):
 def gate(s, qty, ref, **kw):
     a = dict(lev=5, stop_px=stop_for(s, ref), available=10**6, mark=ref)
     a.update(kw)
-    return precheck_order(R[s], a.get("brackets", BRACKETS[s]), qty, ref, a["lev"], a["stop_px"], a["available"], 1,
+    return precheck_order(R[s], a.get("brackets", BRACKETS[s]), qty, ref, a["lev"], a["stop_px"], a["available"],
+                          a.get("side", 1),
                           bid=a.get("bid"), mark=a["mark"])[0]
 
 
@@ -102,7 +103,12 @@ def test_gate_other_labels_are_distinct(s):
     assert gate(s, big, ref, lev=20, available=10**9) == "bracket"
     assert gate(s, qty, ref, mark=ref * r.pct_up * Decimal("0.99")) is None            # PERCENT_PRICE edge
     assert gate(s, qty, ref, mark=ref / r.pct_up / Decimal("1.01")) == "percent_price"
-    assert gate(s, qty, ref, mark=ref / r.pct_down * Decimal("1.01")) == "percent_price"
+    # A buy below mark × multiplierDown is valid on Binance (only SELL has that floor), e.g. a resting V long.
+    assert gate(s, qty, ref, mark=ref / r.pct_down * Decimal("1.01")) is None
+    assert gate(s, qty, ref, side=-1, mark=ref / r.pct_down * Decimal("1.01")) == "percent_price"   # sell floor
+    short_stop = ref + 100 * r.tick_size
+    assert gate(s, qty, ref, side=-1, stop_px=short_stop, mark=ref / r.pct_up / Decimal("1.01")) is None   # no sell cap
+    assert gate(s, qty, ref, side=-1, stop_px=short_stop, mark=Decimal(0)) == "filter_read_failed"
     assert precheck_order(r, [], qty, ref, 5, sp, 10**6, mark=ref)[0] == "filter_read_failed"
     assert precheck_order(r, BRACKETS[s], qty, ref, 5, sp, 10**6, mark=None)[0] == "filter_read_failed"
     no_lot = dataclasses.replace(r, mkt_step_size=None)
