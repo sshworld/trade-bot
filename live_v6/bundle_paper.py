@@ -36,7 +36,7 @@ from .strategies.bundle_v5 import BundleConfig, BundleDriver, Market, PaperPort,
 log = logging.getLogger("live_v6.bundle_paper")
 FAPI = "https://fapi.binance.com"
 WWW = "https://www.binance.com"
-IV = {5: "5m", 60: "1h", 240: "4h", 1440: "1d"}
+IV = {1: "1m", 5: "5m", 60: "1h", 240: "4h", 1440: "1d"}
 H_START_MS = 1672531200000          # 2023-01-01 UTC: p98's daily history starts here (ATR / 52w-high seeds)
 WARM_WEIGHT_MAX = 1000              # used request weight (1 min, per IP; limit 2400) above which the warm-up waits
 WARM_TIMEOUT_S = 3.0                # per request of the warm-up (the client default is 10 s)
@@ -76,7 +76,7 @@ class PublicREST:
 
 def _bar(row, mark=False):
     return dict(t=int(row[0]) // 60000, o=float(row[1]), h=float(row[2]), l=float(row[3]), c=float(row[4]),
-                qv=0.0 if mark else float(row[7]), close_ms=int(row[6]))
+                v=0.0 if mark else float(row[5]), qv=0.0 if mark else float(row[7]), close_ms=int(row[6]))
 
 
 class RestMarket(Market):
@@ -194,7 +194,10 @@ class RestMarket(Market):
                                                       "endTime": end * 60000 - 1, "limit": 1500})
                 if not rows:
                     break
-                out += [dict(t=int(x[0]) // 60000, o=float(x[1]), h=float(x[2]), l=float(x[3]), c=float(x[4])) for x in rows]
+                if interval == 1:
+                    out.extend(_bar(x) for x in rows)
+                else:
+                    out += [dict(t=int(x[0]) // 60000, o=float(x[1]), h=float(x[2]), l=float(x[3]), c=float(x[4])) for x in rows]
                 start = out[-1]["t"] + interval
                 if len(rows) < 1500:
                     break
@@ -371,6 +374,8 @@ def build_paper(rest=None, clock=time.time, notifier=None):
     if cfg.b_risk_pct > 0 and port.entry_mode != "market":   # as the live strategy (BundleV5.__init__)
         raise ValueError("B > 0 needs LIVE_V6_ENTRY_MODE=market (a breakdown short is a market order with its stop, "
                          "never a resting limit)")
+    if cfg.v_risk_pct and port.entry_mode != "market":
+        raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
     drv = BundleDriver(m, port, cfg, state=st.get("drv"))
     if not drv.macro or max(t for t, _, _ in drv.macro) < clock() // 60:
         tg.send("⚠️ [모의] 거시지표 일정 CSV에 앞으로의 일정 없음 — M 신호 없음 (LIVE_V6_BUNDLE_SCHEDULE 갱신 필요)", kind="review")

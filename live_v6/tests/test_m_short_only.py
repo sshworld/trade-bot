@@ -292,10 +292,10 @@ def test_recipe_scope_refused(offline, cid, plan, side):
 
 # ── (f) the release profile ──
 def test_release_profile_is_m_2pct_short_only_with_the_far_tp(monkeypatch):
-    # 2026-12-07: M off with every other sleeve; the exit policy line is gone because it needs M > 0.
+    # M is off in the V release. Its exit policy needs M > 0.
     profile = Path(__file__).resolve().parents[1] / "deploy" / "ssanggeuli-live.env"
     settings = dict(line.split("=", 1) for line in profile.read_text().splitlines())
-    assert settings["LIVE_V6_BUNDLE_RISK_PCT"] == "M:0,D:0,R:0,H:0,B:0"
+    assert settings["LIVE_V6_BUNDLE_RISK_PCT"] == "M:0,D:0,R:0,H:0,B:0,V:0.5"
     assert "LIVE_V6_BUNDLE_M_EXIT_POLICY" not in settings
     monkeypatch.setenv("LIVE_V6_BUNDLE_MARGIN", "pooled")
     monkeypatch.setenv("LIVE_V6_ENTRY_MODE", "market")

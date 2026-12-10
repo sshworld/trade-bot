@@ -1,0 +1,375 @@
+"""Exercise V through bundle intents, the real engine journal and an offline exchange."""
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+import pytest
+
+from live_v6.events import OrderUpdate
+from live_v6.strategies.bundle_v5 import BundleV5, Market
+from live_v6.strategies.bundle_v5_core import B_EXIT_TERMS, Cand
+from live_v6.strategies.bundle_v5_avwap import EXIT_POLICY, HOLD
+from . import fakes
+from .test_avwap_v import BASE, Tape, config
+
+DOGE = "DOGEUSDT"
+
+
+class DogeTape(Tape):
+    def klines(self, sym, *args):
+        return super().klines(sym, *args) if sym == DOGE else []
+
+
+@pytest.fixture
+def desk(offline, monkeypatch):
+    now = [BASE * 60 + 5.]
+    clock = lambda: now[0]
+    monkeypatch.setattr(fakes, "time", SimpleNamespace(time=clock))
+    def start(pct=.5, market=None, *, dedicated=True, **kw):
+        strategy = BundleV5(market=market or Market(), cfg=config(pct))
+        strategy.cfg.v_dedicated_account = dedicated
+        eng = offline.engine(clock=clock, strategy=strategy, take_profit=True, enable_short=True, **kw)
+        eng.startup()
+        assert eng.started
+        return eng
+    return SimpleNamespace(start=start, now=now, ex=offline.inner, fx=offline.fx, backend=offline)
+
+
+def quote(eng, *, sym=DOGE, side=1, entry=.149, sl=.145, tp=.159, atr=.015, conf=BASE-2):
+    i = eng.now_ms() // 60_000
+    c = Cand(f"V-{sym}-{i}", 5, sym, i, side, entry, sl, tp, 5, 1, 1, 5, .00001, i+HOLD,
+             dict(anchor=conf-3, confirmed=conf, avwap=entry, q=sl, extreme=tp, atr=atr))
+    drv = eng.strategy._driver(eng)
+    drv.enabled = ["V"]
+    eng.strategy.port.handle([dict(type="v_quote", i=i, cand=c, qty=1250., entry=entry, stop=sl, lev=5,
+                                  h_exit={"name": EXIT_POLICY, "tp_px": tp})], i, drv)
+    return eng.strategy.port.take()[0]
+
+
+def pending(eng, sym=DOGE):
+    it = eng.st["intents"][eng._pending_postonly(sym)]
+    return it["cid"], it["pending"]["ocid"]
+
+
+def protections(desk, sym=DOGE):
+    return {o["type"]: o for o in desk.ex.open_orders(sym)}
+
+
+def test_end_to_end_from_closed_minutes_to_gtx_and_first_fill(desk):
+    eng = desk.start(market=DogeTape(scale=.0015))
+    desk.ex.price[DOGE] = D(".165")
+    desk.ex.books = {DOGE: {"bid": D(".16499"), "ask": D(".16501")}}
+    for minute in range(1, 4):
+        desk.now[0] = (BASE+minute)*60+5
+        eng.on_bar_close()
+    _, cid = pending(eng)
+    order = desk.ex.orders[cid]
+    assert order["type"] == "LIMIT" and order["price"] == D(".15150")
+    assert order["orig_qty"] == D("1111")  # 1000 × 0.5% / (0.15150 − 0.14700)
+    assert not eng.strategy.drv.book.positions() and not eng.st["pos"]
+    desk.ex.fill_limit(cid, 30)
+    eng.on_event(OrderUpdate(DOGE, {"c": cid, "x": "TRADE"}, eng.now_ms()))
+    p = protections(desk)
+    assert p["STOP_MARKET"]["stop_price"] == D(".147") and p["STOP_MARKET"]["working_type"] == "MARK_PRICE"
+    assert p["LIMIT"]["reduce_only"] and p["LIMIT"]["price"] == D(".1704") and p["LIMIT"]["qty"] == 30
+    assert desk.ex.orders[cid]["status"] == "CANCELED" and not eng.st["intents"]
+    assert len(eng.strategy.drv.book.positions()) == 1
+    desk.ex.fill_limit(p["LIMIT"]["client_id"], 30)
+    eng.reconcile()
+    assert desk.ex.open_orders(DOGE) == [] and not eng.st["pos"] and not eng.strategy.drv.book.positions()
+    desk.now[0] += 60
+    eng.on_bar_close()
+    assert not eng.st["intents"] and not any(name == "market" for name, _ in desk.fx.calls)
+
+
+def test_catchup_values_a_recovered_position_only_after_its_first_fill(desk, monkeypatch):
+    eng = desk.start(market=DogeTape(scale=.0015))
+    drv = eng.strategy._driver(eng)
+    drv.next_i = BASE
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    desk.now[0] = (BASE + 3) * 60 + 5
+    desk.ex.fill_limit(cid, 30)
+    eng.on_event(OrderUpdate(DOGE, {"c": cid, "x": "TRADE"}, eng.now_ms()))
+    assert protections(desk)["LIMIT"]["qty"] == 30 and not drv.book.positions()
+
+    observed = {}
+    process = drv.process
+    def observe(i):
+        observed[i - BASE] = [s["q"] for _, s in drv.book.positions()]
+        return process(i)
+    monkeypatch.setattr(drv, "process", observe)
+    desk.now[0] += 120
+    eng.strategy.on_bar_close((BASE + 5) * 60_000, eng)
+    assert observed == {0: [], 1: [], 2: [], 3: [], 4: [30], 5: [30]}
+    assert drv.book.audit["entries"] == 1
+
+
+def test_keep_queue_replace_changed_terms_and_cancel_with_no_orphan(desk):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    first, old = pending(eng)
+    assert desk.ex.orders[old]["price"] == D(".149") and desk.ex.orders[old]["orig_qty"] == 1250
+    assert protections(desk)["STOP_MARKET"]["qty"] == 1250
+    desk.now[0] += 60
+    eng.execute([quote(eng)])
+    assert pending(eng) == (first, old)
+    desk.now[0] += 60
+    eng.execute([quote(eng, entry=.148)])
+    _, new = pending(eng)
+    assert old != new and desk.ex.orders[old]["status"] == "CANCELED"
+    assert desk.ex.orders[new]["price"] == D(".148")
+    assert {o["client_id"] for o in desk.ex.open_orders(DOGE)} == {new, pending(eng)[0]+"p"}
+    desk.now[0] += 60
+    eng.execute([], eng.now_ms() // 60_000 * 60_000)
+    assert not eng.st["intents"] and desk.ex.open_orders(DOGE) == []
+    assert not eng.meta.get("v_filled") and not eng.strategy.drv.book.positions()
+
+
+@pytest.mark.parametrize("response", ["reject", "expired"])
+def test_would_take_waits_until_next_minute_without_consuming_setup(desk, response):
+    eng = desk.start()
+    if response == "reject":
+        desk.ex.gtx_reject = 1
+    else:
+        def expire(fn, *args):
+            o = fn(*args)
+            desk.ex.orders[o["client_id"]]["status"] = "EXPIRED"
+            return dict(o, status="EXPIRED")
+        desk.fx.inject("limit_postonly", expire)
+    eng.execute([quote(eng)])
+    eng.execute([quote(eng)])
+    assert sum(n == "limit_postonly" for n, _ in desk.fx.calls) == 1
+    assert not eng.st["intents"] and not eng.meta.get("v_filled") and not desk.ex.open_orders(DOGE)
+    desk.now[0] += 60
+    eng.execute([quote(eng)])
+    assert pending(eng) and not any(n == "market" for n, _ in desk.fx.calls)
+
+
+@pytest.mark.parametrize("race", ["partial", "full"])
+def test_fill_during_reprice_is_protected_no_replacement(desk, race):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, old = pending(eng)
+    qty = D(7) if race == "partial" else desk.ex.orders[old]["orig_qty"]
+    def fill_before_cancel(cancel, sym, order):
+        desk.ex.fill_limit(old, qty)
+        return cancel(sym, order)
+    desk.fx.inject("cancel", fill_before_cancel, match=lambda s, o: o["client_id"] == old)
+    desk.now[0] += 60
+    eng.execute([quote(eng, entry=.148, sl=.144, tp=.161)])
+    assert not eng.st["intents"]
+    exits = protections(desk)
+    assert exits["LIMIT"]["price"] == D(".159") and exits["LIMIT"]["qty"] == qty
+    assert exits["STOP_MARKET"]["stop_price"] == D(".145") and exits["STOP_MARKET"]["qty"] == qty
+    assert not exits["STOP_MARKET"]["close_position"] and exits["STOP_MARKET"]["reduce_only"]
+    assert sum(n == "limit_postonly" for n, _ in desk.fx.calls) == 1
+    desk.ex.fill_limit(exits["LIMIT"]["client_id"], qty)
+    eng.reconcile()
+    desk.now[0] += 60
+    eng.execute([quote(eng)])
+    assert not desk.ex.open_orders(DOGE) and not eng.st["pos"] and eng.meta["v_filled"][DOGE] == BASE-2
+
+
+@pytest.mark.parametrize("cause", ["range", "halt", "disabled", "stale"])
+def test_withdrawals_keep_setup_armed(desk, cause):
+    eng = desk.start(daily_loss_halt=.1, daily_halt_flatten=False, daily_halt_s=0)
+    eng.execute([quote(eng)])
+    if cause == "range":
+        desk.ex.price[DOGE] = D(".17")
+    elif cause == "halt":
+        eng.meta["equity"] = str(D(eng.meta["dl_base"])*D(".90"))
+        eng.check_daily_halt()
+        assert eng.meta["daily_halt"] and not eng.st["intents"]
+    elif cause == "disabled":
+        eng.strategy.cfg.v_risk_pct = 0
+    else:
+        desk.now[0] += 120
+    eng.poll_postonly()
+    assert not eng.st["intents"] and not eng.meta.get("v_filled") and desk.ex.open_orders(DOGE) == []
+
+
+@pytest.mark.parametrize("pct,qty", [(0., 0), (.5, 0), (0., 12), (.5, 12)])
+def test_restart_recovers_journalled_gtx_even_if_v_disabled(desk, pct, qty):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    if qty:
+        desk.ex.fill_limit(cid, qty)
+    restored = desk.start(pct)
+    assert not restored.st["intents"] and desk.ex.orders[cid]["status"] == "CANCELED"
+    if qty:
+        exits = protections(desk)
+        assert exits["LIMIT"]["qty"] == exits["STOP_MARKET"]["qty"] == qty
+        desk.ex.fill_limit(exits["LIMIT"]["client_id"], qty)
+        restored.reconcile()
+        assert restored.meta["v_filled"][DOGE] == BASE-2
+    assert desk.ex.open_orders(DOGE) == [] and not restored.st["pos"]
+
+
+def test_unknown_order_identity_on_restart_never_cancels_by_unverified_id(desk):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    desk.fx.inject("get_order", lambda fn, *a: dict(fn(*a), id="different"))
+    restored = desk.start()
+    assert restored.st["intents"] and desk.ex.orders[cid]["status"] == "NEW" and len(desk.ex.open_orders(DOGE)) == 2
+    restored.poll_postonly()
+    assert not restored.st["intents"] and not desk.ex.open_orders(DOGE)
+
+
+def test_cancel_failure_then_fill_and_retry_covers_final_quantity(desk):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    desk.ex.fill_limit(cid, 7)
+    def unavailable(_, sym, order):
+        # The partially filled quantity has both exits before waiting on the residual cancel.
+        assert any(o["reduce_only"] and o["type"] == "LIMIT" and o["qty"] == 7 for o in desk.ex.open_orders(sym))
+        raise fakes.ExchangeUnavailable("cancel response unavailable")
+    desk.fx.inject("cancel", unavailable, match=lambda s, o: o["client_id"] == cid)
+    eng.poll_postonly()
+    assert pending(eng) and protections(desk)["LIMIT"]["qty"] == 7
+    desk.ex.fill_limit(cid, 3)
+    eng.poll_postonly()
+    eng.reconcile()
+    assert not eng.st["intents"] and protections(desk)["LIMIT"]["qty"] == 10
+    assert desk.ex.orders[cid]["status"] == "CANCELED" and D(eng.st["pos"][DOGE]["entry_qty"]) == 10
+
+
+def test_short_72h_from_fill_and_whole_tp_until_deadline(desk):
+    eng = desk.start()
+    eng.execute([quote(eng, side=-1, entry=.151, sl=.155, tp=.143)])
+    _, cid = pending(eng)
+    desk.now[0] += 40
+    desk.ex.fill_limit(cid, 70)
+    eng.poll_postonly()
+    j = eng.st["pos"][DOGE]
+    assert j["entry_fill_ms"] == eng.now_ms() and not j.get("be_done")
+    exits = protections(desk)
+    assert exits["LIMIT"]["qty"] == 70 and exits["LIMIT"]["price"] == D(".143")
+    assert exits["STOP_MARKET"]["side"] == exits["LIMIT"]["side"] == "BUY"
+    desk.now[0] += HOLD*60-1
+    eng.reconcile()
+    assert DOGE in eng.st["pos"]
+    desk.now[0] += 1
+    eng.reconcile()
+    assert not desk.ex.open_orders(DOGE) and not eng.st["pos"]
+    assert eng.meta["trades"][-1]["reason"] == "bundle_time"
+    assert all(o["reduce_only"] for o in desk.ex.orders.values() if o.get("type") != "LIMIT")
+
+
+@pytest.mark.parametrize("wallet", ["1", "10"])
+def test_live_minimum_quantity_and_notional_skip_without_risk_floor(desk, wallet):
+    desk.ex.wallet = D(wallet)
+    eng = desk.start()
+    # Under 1 lot for wallet=1 and under minimum notional for wallet=10.
+    eng.execute([quote(eng, sl=.139)])
+    assert not desk.ex.open_orders(DOGE) and not eng.st["intents"] and not eng.meta.get("v_filled")
+    assert not any(name in ("limit_postonly", "market") for name, _ in desk.fx.calls)
+
+
+def test_pending_entries_reserve_same_side_and_manual_symbol_is_untouched(desk):
+    eng = desk.start()
+    eng.execute([quote(eng), quote(eng, sym="XRPUSDT", entry=.595, sl=.585, tp=.62, atr=.05),
+                 quote(eng, sym="SOLUSDT", entry=149., sl=146., tp=156., atr=10.)])
+    assert {it["sym"] for it in eng.st["intents"].values()} == {DOGE, "XRPUSDT"}
+    desk.ex.market("SOLUSDT", "BUY", D(1), "human-position")
+    desk.ex.stop("SOLUSDT", "SELL", D(120), "human-stop")
+    eng.reconcile()
+    assert eng.st["unknown"]["SOLUSDT"]["stop_cid"] == "human-stop"
+    eng.execute([], eng.now_ms())
+    eng.execute([quote(eng, sym="SOLUSDT", entry=149., sl=146., tp=156., atr=10.)])
+    assert [o["client_id"] for o in desk.ex.open_orders("SOLUSDT")] == ["human-stop"]
+    assert desk.ex.pos["SOLUSDT"]["amt"] == 1
+
+
+def test_b_still_uses_market_with_v_enabled(desk):
+    eng = desk.start()
+    i = eng.now_ms() // 60_000
+    it = dict(type="enter", sym=DOGE, side=-1, T=i*60_000, model_id=i*60_000,
+              cid=f"B-{DOGE}-{i}", stop_dist=.01, signal_px=.15,
+              fixed=dict(qty=100, stop_px=.16, lev=5, h_exit=B_EXIT_TERMS["b_exit_v1"]))
+    eng.execute([it])
+    assert eng.st["pos"][DOGE]["side"] == -1
+    assert any(name == "market" for name, _ in desk.fx.calls) and not any(name == "limit_postonly" for name, _ in desk.fx.calls)
+
+
+@pytest.mark.parametrize("call", ["stop", "limit_postonly"])
+def test_process_loss_after_exchange_acceptance_recovers_only_own_orders(desk, call):
+    eng = desk.start()
+    desk.fx.inject(call, "kill_after")
+    with pytest.raises(fakes.ProcessKilled):
+        eng.execute([quote(eng)])
+    desk.ex.stop(DOGE, "SELL", D(".11"), "v6tDOGE847p", qty=20)  # prior bot process
+    human = desk.ex.stop(DOGE, "SELL", D(".12"), "other-botp", qty=10)
+    restored = desk.start()
+    assert not restored.st["intents"] and not restored.st["pos"]
+    assert [o["client_id"] for o in desk.ex.open_orders(DOGE)] == [human["client_id"]]
+
+
+def test_rejected_entry_with_failed_prearm_cancel_is_retried_before_requote(desk):
+    eng = desk.start()
+    desk.ex.gtx_reject = 1
+    desk.fx.inject("cancel", "unavailable")
+    eng.execute([quote(eng)])
+    assert eng.st["intents"] and len(desk.ex.open_orders(DOGE)) == 1
+    eng.poll_postonly()
+    assert not eng.st["intents"] and not desk.ex.open_orders(DOGE)
+    assert sum(name == "limit_postonly" for name, _ in desk.fx.calls) == 1
+
+
+def test_restart_after_prearm_already_closed_the_fill(desk):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    desk.ex.fill_limit(cid, 12)
+    desk.ex.set_price(DOGE, ".144")
+    restored = desk.start()
+    assert not restored.st["pos"] and not restored.st["intents"] and not desk.ex.open_orders(DOGE)
+    assert restored.meta["v_filled"][DOGE] == BASE-2 and len(restored.meta["trades"]) == 1
+    assert not any(name == "limit_gtc" for name, _ in desk.fx.calls)
+
+
+def test_same_size_same_price_manual_reopen_before_restart_is_left_to_owner(desk):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    desk.ex.fill_limit(cid, 60)
+    eng.poll_postonly()
+    desk.now[0] += 5
+    desk.ex.price[DOGE] = D(".149")
+    desk.ex.market(DOGE, "SELL", D(60), "human-exit", True)
+    desk.ex.market(DOGE, "BUY", D(60), "human-reopen")
+    desk.ex.stop(DOGE, "SELL", D(".135"), "human-stop")
+    restored = desk.start()
+    assert restored.in_manual(DOGE) and DOGE not in restored.st["pos"] and desk.ex.pos[DOGE]["amt"] == 60
+    assert [o["client_id"] for o in desk.ex.open_orders(DOGE)] == ["human-stop"]
+
+
+def test_recovery_disabled_with_external_position_and_only_unfilled_v(desk):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    desk.ex.market(DOGE, "BUY", D(50), "human-open")
+    restored = desk.start(0)
+    stop, = desk.ex.open_orders(DOGE)
+    assert restored.st["unknown"][DOGE]["stop_cid"] == stop["client_id"] and not restored.st["intents"]
+    assert stop["close_position"] and desk.ex.pos[DOGE]["amt"] == 50
+
+
+def test_production_order_parameters_without_transport():
+    from live_v6.exchange import BinanceREST
+    rest = object.__new__(BinanceREST)
+    calls = []
+    def reply(method, path, params, **kwargs):
+        calls.append((path, params, kwargs))
+        return dict(params, orderId=23, status="NEW", origQty=params["quantity"],
+                    clientOrderId=params.get("newClientOrderId"))
+    rest._req = reply
+    got = rest.limit_postonly(DOGE, "BUY", D(33), D(".149"), "v6tDOGE7vL0")
+    rest.limit_gtc(DOGE, "SELL", D(33), D(".159"), "v6tDOGE7vt1", reduce_only=True)
+    rest.stop(DOGE, "SELL", D(".145"), "v6tDOGE7vp", qty=D(33))
+    assert got["time_in_force"] == "GTX" and got["price"] == D(".149") and got["side"] == "BUY"
+    assert [(p, v["type"]) for p, v, _ in calls] == [
+        ("/fapi/v1/order", "LIMIT"), ("/fapi/v1/order", "LIMIT"), ("/fapi/v1/algoOrder", "STOP_MARKET")]
+    assert calls[1][1]["timeInForce"] == "GTC" and calls[1][1]["reduceOnly"] == "true"
+    assert calls[2][1]["workingType"] == "MARK_PRICE" and calls[2][1]["reduceOnly"] == "true"

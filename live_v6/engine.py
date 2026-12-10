@@ -37,6 +37,8 @@ from decimal import Decimal
 from . import strategy as S
 from .events import MARKET_EVENTS, AccountUpdate, Kline, Mark, OrderUpdate, StreamStatus, Trade
 from .strategies.base import DataNotReady
+from .strategies.bundle_v5_avwap import EXIT_POLICY as V_EXIT_POLICY, HOLD as V_HOLD, LIFE as V_LIFE
+from .strategies.bundle_v5_signals import S as BUNDLE_SYMBOLS
 from .exchange import BinanceREST, ExchangeError, ExchangeUnavailable, OrderRejected, RateLimited, WouldTrigger, rules_from_info
 from .notify import Notifier
 from .rules import D, SymbolRules, stop_price
@@ -194,6 +196,19 @@ def _tick_near(px: Decimal, tick: Decimal) -> Decimal:
     return (px / tick).to_integral_value() * tick
 
 
+def _v_exit(j):
+    return (j.get("h_exit") or {}).get("name") == V_EXIT_POLICY
+
+
+@dataclass
+class VFillHistory:
+    first_ms: int
+    average: Decimal
+    before: Decimal  # signed exchange quantity on V's side before the first GTX execution
+    rows: list
+    balanced_prior: bool  # the full lookup also contains the other side of a round trip at the flat boundary
+
+
 TERMINAL_ORDER = frozenset({"FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "CANCELED", "REJECTED"})
 
 
@@ -231,6 +246,9 @@ class V6Engine:
         self._feed_last: dict = {}                          # feed ("mark" / "kline" / "trade") → last event (clock s)
         self._dirty = False
         self._last_reconcile = 0.0
+        self._v_poll_at = {}
+        self._v_upnl = {}
+        self._v_account_ms = 0
         self.blocks: dict[str, str] = {STARTUP: "startup"}
         self.rules: dict = {}
         self.brackets: dict = {}
@@ -258,6 +276,11 @@ class V6Engine:
         if hasattr(inner, "on_rate_limit"):
             inner.on_rate_limit = self._on_rate_limit
         self.bundle = getattr(strategy, "name", "") == "bundle_v5"
+        # Migrate journals written before the explicit marker, even if V is disabled now.
+        if self.bundle and (self.v_enabled or "v" in (strategy.state.get("drv") or {})
+                            or "v_attempt" in self.meta or "v_filled" in self.meta
+                            or any(r.get("v_quote") for r in (*self.st["pos"].values(), *self.st["intents"].values()))):
+            self.meta["v_ever_enabled"] = True
         self._external_symbols = set()
         self._bundle_sent = {}
         self.line = None
@@ -267,6 +290,7 @@ class V6Engine:
             self.line = configure(self, os.environ)
         if isinstance(inner, BinanceREST):
             inner.line = self.line
+            inner.v_account_events = bool(self._v_daily_guard_active())
 
     # ───────────────────────── infra ─────────────────────────
     def now_ms(self) -> int:
@@ -275,6 +299,10 @@ class V6Engine:
     @property
     def meta(self) -> dict:
         return self.st["meta"]
+
+    @property
+    def v_enabled(self):
+        return self.bundle and bool(getattr(getattr(self.strategy, "cfg", None), "v_risk_pct", 0))
 
     def save(self):
         self.store.save(self.st)
@@ -291,12 +319,12 @@ class V6Engine:
     def x(self, name, *a, **kw):
         """Exchange call with §8c L0 accounting: a transient error (timeout / 5xx / 429 / 418 / network) pauses NEW
         entries only — never closes anything; 3 successful calls clear it; alert only if it lasts > 60 s."""
-        if self.line is not None and a and name in ("stop", "take_profit", "market", "limit_postonly", "set_margin_type", "set_leverage"):
+        if self.line is not None and a and name in ("stop", "take_profit", "market", "limit_gtc", "limit_postonly", "set_margin_type", "set_leverage"):
             sym = a[0]
             if sym in self._external_symbols or self.line.owns(sym):
                 raise ExchangeError(f"{sym} ownership unresolved")
-            if name in ("stop", "take_profit", "market", "limit_postonly"):
-                cid = a[4] if name == "limit_postonly" else a[3]
+            if name in ("stop", "take_profit", "market", "limit_gtc", "limit_postonly"):
+                cid = a[4] if name in ("limit_gtc", "limit_postonly") else a[3]
                 self._bundle_sent.setdefault(sym, set()).add(cid)
         if name == "cancel" and len(a) > 1 and isinstance(a[1], dict):
             if self.line is not None and a[1].get("client_id") not in self._bundle_order_ids(a[0]):
@@ -321,6 +349,9 @@ class V6Engine:
                 r = [o for o in r if o["client_id"] in own]
             else:
                 self._external_symbols.discard(a[0])
+        elif name == "open_orders" and (self.st["pos"].get(a[0]) or {}).get("v_quote"):
+            own = self._bundle_order_ids(a[0])
+            r = [o for o in r if o["client_id"] in own]
         if self._ok_streak >= self.cfg.api_recover_n:
             self._fault_since = None
             if API_ERRORS in self.blocks:
@@ -333,10 +364,14 @@ class V6Engine:
         for cid, it in self.st["intents"].items():
             if it["sym"] == sym:
                 ids.update((cid, cid+"p", (it.get("pending") or {}).get("ocid")))
+                if it.get("v_quote"):
+                    ids.update(f"{cid}s{i}" for i in range(int(it.get("stop_seq", 0))))
         j = self.st["pos"].get(sym) or self.meta.get("manual", {}).get(sym, {}).get("journal")
         if j:
             cid = j["cid"]
             ids.update((cid, cid+"p"))
+            if j.get("v_quote"):
+                ids.add(cid + "L0")
             for leg in ("t1", "t2"):
                 rev = int(j.get("tp_revisions", {}).get(leg, {}).get("rev", 0))
                 ids.update(self._tp_cid(j, leg, i) for i in range(rev+1))
@@ -461,9 +496,12 @@ class V6Engine:
             if self.line is not None:
                 self.line.start()
                 self.line.retire_if_idle()
+            self.withdraw_v_orders("restart")
             self.resolve_intents()
             self.reconcile()
             for s in self.cfg.symbols:
+                if self.v_enabled and s not in self._flat_confirmed:
+                    continue
                 if self.line is not None and self._skip_startup_config(s):
                     continue
                 if s not in self.st["pos"] and s not in self.st["unknown"] and not self.in_manual(s):
@@ -544,6 +582,10 @@ class V6Engine:
         """An entry intent survives a crash between 'order sent' and 'position journaled': resolve it by client id."""
         for cid, it in list(self.st["intents"].items()):
             if it.get("pending"):                           # post-only entry: poll_postonly resolves it (cancel at timeout)
+                continue
+            if it.get("v_quote"):
+                # No GTX can be sent until its pending client ID has been saved.
+                self._postonly_abandon(it["sym"], cid, it, "prearm_only", "no journalled GTX submission")
                 continue
             try:
                 o = self.x("get_order", it["sym"], cid)
@@ -794,9 +836,12 @@ class V6Engine:
 
     def execute(self, intents, T=None):
         """Run strategy intents. Exits always; entries only inside the act window and trading period."""
+        if T is not None or any((it.get("fixed") or {}).get("v_quote") for it in intents):
+            intents = self._refresh_v_quotes(intents, T)
         for it in intents:
             sym = it["sym"]
-            if self.line is not None and it.get("owner") and it["type"] in ("stop", "exit"):
+            if (it.get("owner") and it["type"] in ("stop", "exit")
+                    and (self.line is not None or self.meta.get("v_ever_enabled") or it["owner"].startswith("V-"))):
                 journal = self.st["pos"].get(sym, {})
                 if journal.get("bundle_cid") != it["owner"] and not (
                         not journal.get("bundle_cid") and journal.get("model_entry_open") == it.get("owner_time")):
@@ -830,7 +875,7 @@ class V6Engine:
                 ok = self.enter(sym, it["stop_dist"], t, model_id=it.get("model_id"), signal_px=it.get("signal_px"),
                                 side=int(it.get("side", 1)), fixed=it.get("fixed"), bundle_cid=it.get("cid"))
                 if not ok and it.get("fixed") is not None and not self._ef_done:
-                    pending = any(x.get("sym") == sym and (x.get("pending") or x.get("bundle_cid") == it.get("cid"))
+                    pending = any(x.get("sym") == sym and ((x.get("pending") and not self.meta.get("v_ever_enabled")) or x.get("bundle_cid") == it.get("cid"))
                                   for x in self.st["intents"].values())
                     if not pending:
                         self._entry_failed(sym, {"bundle_cid": it.get("cid"), "model_id": it.get("model_id")},
@@ -859,6 +904,8 @@ class V6Engine:
         if isinstance(ev, MARKET_EVENTS):
             self._last_market_ev = now
             self._feed_last[self._feed_of(ev)] = now
+            if isinstance(ev, Kline) and ev.interval == "1m" and ev.closed and self.meta.get("v_working"):
+                self._v_closed_bar(ev.sym, int(ev.bar["open_time"]) // 60_000, ev.bar["low"], ev.bar["high"])
             if isinstance(ev, Mark):
                 self.marks[ev.sym] = ev.price
                 self._track_mark(ev)
@@ -874,11 +921,19 @@ class V6Engine:
                     self._breach_seen[ev.sym] = now                 # at most one REST check per symbol per 5 s
                     self.breach_check(ev.sym, ev.price, "mark stream")
         elif isinstance(ev, (OrderUpdate, AccountUpdate)):
+            if isinstance(ev, AccountUpdate) and ev.raw.get("e") == "ACCOUNT_UPDATE":
+                if self._v_daily_guard_active():
+                    self._v_account_event(ev)
+                self._v_account_positions(ev)
+            v_stop = self._v_stop_event(ev)
             if isinstance(ev, OrderUpdate) and ev.raw.get("x") == "TRADE":
+                if not v_stop:
+                    self._on_v_trade(ev)
                 jh = self.st["pos"].get(ev.sym)
                 if jh and jh.get("hold_next_ms"):
                     jh["hold_next_ms"] = 0                  # D: a new fill on a held coin → re-read at once
-            self.stop_monitor(ev)                           # TA: stop CANCELED/EXPIRED → replace now (no REST read)
+            if not v_stop:
+                self.stop_monitor(ev)
             self._note_exit_order(ev)
             self._dirty = True                              # fills / position change → reconcile from REST now
         if self.started:
@@ -886,6 +941,115 @@ class V6Engine:
             if intents:
                 self.save()                                 # strategy flags (e.g. one entry per bar) before acting
                 self.execute(intents)
+
+    def _on_v_trade(self, ev):
+        sym, raw = ev.sym, ev.raw
+        cid = self._pending_postonly(sym)
+        it = self.st["intents"].get(cid)
+        j = self.st["pos"].get(sym)
+        if not ((it and it.get("v_quote")) or (j and j.get("v_quote"))):
+            return
+        try:
+            if it and it.get("v_quote"):
+                pd = it["pending"]
+                if raw.get("c") == pd["ocid"]:
+                    it.update(withdraw="first_fill", v_trade_seen=True)
+                    self.save()
+                    if self.ban_left():
+                        return
+                    # Binance ORDER_TRADE_UPDATE carries the same cumulative execution as GET order.
+                    # A full, authenticated event can lead a lagging REST replica.
+                    try:
+                        order = dict(id=str(raw["i"]), client_id=raw["c"], status=raw["X"], symbol=raw["s"],
+                                     type=raw["o"], side=raw["S"], time_in_force=raw["f"],
+                                     reduce_only={"true": True, "false": False}.get(str(raw["R"]).lower()),
+                                     orig_qty=D(raw["q"]), price=D(raw["p"]), executed_qty=D(raw["z"]))
+                    except (KeyError, ArithmeticError, TypeError, ValueError):
+                        order = None
+                    if self._v_order_matches(it, order) and order["executed_qty"] > 0:
+                        self._poll_one(cid, it, order=order)
+                        return
+                elif raw.get("c") and raw["c"] not in self._bundle_order_ids(sym):
+                    it.update(v_external_trade=True, withdraw="external_trade")
+                    self.save()
+                if not self.ban_left():
+                    self.poll_postonly(only=cid)
+            elif not self.ban_left():
+                row = self.x("positions", (sym,)).get(sym)
+                if row and self._row_amt({sym: row}, sym):
+                    self._reconcile_open_v(sym, j, row, self.x("open_orders", sym))
+        except ExchangeError as e:
+            self._dirty = True
+            log.warning("%s V stream execution awaiting reconciliation: %s", sym, e)
+
+    def _v_stop_event(self, ev):
+        raw = ev.raw if isinstance(ev, OrderUpdate) else ev.raw.get("o") if ev.raw.get("e") == "ALGO_UPDATE" else None
+        if not isinstance(raw, dict):
+            return False
+        sym = raw.get("s") or getattr(ev, "sym", None)
+        stop = raw.get("caid") or raw.get("c")
+        pc = self._pending_postonly(sym)
+        it = self.st["intents"].get(pc)
+        j = self.st["pos"].get(sym)
+        record = it if it and it.get("v_quote") else j
+        if not record or not record.get("v_quote") or not stop:
+            return False
+        cid = record["cid"]
+        if stop not in self._bundle_order_ids(sym) or not (stop == cid+"p" or stop.startswith(cid+"s")):
+            return False
+        status = raw.get("X")
+        if status not in (*self.STOP_GONE, "TRIGGERING", "TRIGGERED", "FINISHED", "FILLED", "EXPIRED_IN_MATCH") and raw.get("x") != "TRADE":
+            return False
+        if not it and status in self.STOP_GONE and self._own_cancels.pop(stop, None) is not None:
+            return True
+        if it:
+            it.update(withdraw="stop_gone", v_stop_gone=True)
+        if j:
+            j["v_stop_retry"] = True
+        self.save()
+        if self.ban_left():
+            return True
+        try:
+            if it:
+                self._withdraw_v(pc, it, "stop_gone")
+            elif j:
+                row = self.x("positions", (sym,)).get(sym)
+                if row and row.get("amt"):
+                    self._reconcile_open_v(sym, j, row, self.x("open_orders", sym))
+        except ExchangeError as e:
+            self.alert(f"{sym} V 손절 이벤트 후 보호 재시도", str(e))
+        return True
+
+    def _v_account_positions(self, ev):
+        for p in (ev.raw.get("a") or {}).get("P", []):
+            sym = p.get("s")
+            pc = self._pending_postonly(sym)
+            it = self.st["intents"].get(pc)
+            j = self.st["pos"].get(sym)
+            record = it or j
+            if not record or not record.get("v_quote") or p.get("ps", "BOTH") != "BOTH":
+                continue
+            try:
+                amt = D(p["pa"])
+                row = dict(amt=amt, entry=D(p["ep"]))
+                if not amt.is_finite() or not row["entry"].is_finite():
+                    continue
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                continue
+            try:
+                if it and amt:
+                    it["withdraw"] = "position_changed"
+                    self.save()
+                    if not self.ban_left():
+                        self.poll_postonly(only=pc)
+                    j = self.st["pos"].get(sym)
+                if j and (amt * j["side"] < 0 or amt * j["side"] > D(j["qty"])):
+                    if not self._pending_postonly(sym):
+                        self._v_mixed_alert(sym, j, amt, D(j["qty"]))
+                    if not self.ban_left():
+                        self._reconcile_open_v(sym, j, row, self.x("open_orders", sym), from_stream=True)
+            except ExchangeError as e:
+                self.alert(f"{sym} V 계좌 이벤트 수량 대조 재시도", str(e))
 
     @staticmethod
     def _feed_of(ev):
@@ -982,6 +1146,20 @@ class V6Engine:
         lost = j["stop_lost"]
         if j.get("close_held"):                             # read flat already: whatever is there is not the bot's
             return False
+        if j.get("v_quote"):
+            try:
+                pos = self.x("positions", (sym,))
+                if self._row_amt(pos, sym):
+                    pc = self._pending_postonly(sym)
+                    if pc:
+                        self.poll_postonly(only=pc)
+                    else:
+                        self._reconcile_open_v(sym, j, pos[sym], self.x("open_orders", sym))
+                self._dirty = True
+                return not j.get("stop_lost")
+            except ExchangeError:
+                self._dirty = True
+                return False
         # no REST read before the replacement (TA: replace at once). A hand close + reopen racing this event gets the
         # stop for a moment; the reconcile this event triggers sees the new entry price → manual mode cancels it.
         seq = int(j.get("stop_seq", 0))
@@ -1043,7 +1221,7 @@ class V6Engine:
         except ExchangeError:
             return                                          # REST reconcile retries in ≤5 s
         j = self.st["pos"].get(sym)
-        if j is None or self._foreign_guard(sym, j, amt_now):
+        if j is None or (not j.get("v_quote") and self._foreign_guard(sym, j, amt_now)):
             return                                          # C: not this journal's position → never market-closed
         self.alert("손절가 돌파인데 거래소 손절 미작동 — 이 포지션만 정리",
                    f"{sym} mark {mark} vs 손절 {self.st['pos'][sym]['stop_px']} ({source}) · 다른 포지션 유지")
@@ -1077,10 +1255,18 @@ class V6Engine:
                 j = self.st["pos"].get(s) or self.st["unknown"].get(s) or {}   # TA R4: unknown positions count too
                 out.append({"sym": s, "side": 1 if p["amt"] > 0 else -1,
                             "risk_frac": float(j.get("risk_frac", self.cfg.sizing.risk_pct / 100 * 2))})  # not yet seen → 1%
+        occupied = {b["sym"] for b in out}
+        for it in self.st["intents"].values():
+            if it.get("v_quote") and it["sym"] not in occupied:
+                out.append({"sym": it["sym"], "side": it["side"], "risk_frac": it["risk_frac"]})
         return out
 
     def _dir_capped(self, sym, book, side) -> bool:
         cap = self.cfg.max_same_side
+        if ((self._bundle_signal_id or "").startswith("V-")
+                or any(it.get("v_quote") and it["side"] == side for it in self.st["intents"].values())
+                or any(_v_exit(j) and j["side"] == side for j in self.st["pos"].values())):
+            cap = min(cap or 2, 2)
         n = sum(1 for b in book if b["side"] == side)
         if cap and n >= cap:
             self.skip(sym, "dir_cap", f"{n} {'long' if side > 0 else 'short'} open (cap {cap})")
@@ -1186,9 +1372,32 @@ class V6Engine:
         self.rules[sym], self.brackets[sym] = rules, brk
         qty = (D(str(fixed["qty"])) // rules.order_step) * rules.order_step
         stop_px = _tick_near(D(str(fixed["stop_px"])), rules.tick_size)   # model stop is tick-rounded in float
+        sizing = self.cfg.sizing
+        if self._v_daily_guard_active():
+            self._check_v_account(acct)
+            if self.meta.get("daily_halt"):
+                return None
+        if _v_exit(fixed):
+            quote = fixed["v_quote"]
+            ref = D(quote["e"])
+            target = D(fixed["h_exit"]["tp_px"])
+            if any(px % rules.tick_size for px in (ref, target, D(str(fixed["stop_px"])))):
+                self.skip(sym, "tick", "V quote uses obsolete tick size")
+                return None
+            midpoint = (D(bk["bid"]) + D(bk["ask"])) / 2
+            if abs(midpoint - D(quote["info"]["avwap"])) > D(quote["info"]["atr"]):
+                self.skip(sym, "out_of_range", "V quote more than one daily ATR from the book")
+                return None
+            distance = side * (ref - stop_px)
+            if distance < D(".012") * ref or side * (target - ref) < D("1.5") * distance:
+                self.skip(sym, "outside_protection", "V limit outside the fixed stop and target")
+                return None
+            budget = D(acct["wallet"]) * D(fixed["v_risk_pct"]) / 100
+            qty = (budget / distance // rules.order_step) * rules.order_step
+            sizing = replace(sizing, price_buffer=0.)  # maker limit has an exact price
         lev = int(fixed["lev"])
         why, detail = precheck_order(rules, brk, qty, ref, lev, stop_px, D(acct["available"]), side, bid=bid, mark=mark,
-                                     p=self.cfg.sizing)
+                                     p=sizing)
         if why:
             self.skip(sym, why, detail)
             return None
@@ -1215,7 +1424,8 @@ class V6Engine:
                           f"{'present' if sym in self.st['pos'] else 'none'} (one position per symbol, no averaging)")
             return None
         oo = self.x("open_orders", sym)
-        if self.line is not None and any(o["client_id"] not in self.meta.get("cleanup_due", {}).get(sym, ()) for o in oo):
+        if (self.line is not None or (self._bundle_signal_id or "").startswith("V-")) and any(
+                o["client_id"] not in self.meta.get("cleanup_due", {}).get(sym, ()) for o in oo):
             self.skip(sym, "unowned_order")
             return None
         if any(not (o["close_position"] or o["reduce_only"]) for o in oo):
@@ -1233,11 +1443,34 @@ class V6Engine:
             self.skip(sym, "line_occupied")
             return False
         plan = fixed.get("h_exit") if fixed else None
-        if plan is None and (bundle_cid or "").startswith("B-"):
-            # a B short without its recipe would get the default +1R half take-profit and the breakeven move
-            self.skip(sym, "h_exit_scope", "a B short needs its exit recipe")
+        if plan is None and (bundle_cid or "").startswith(("B-", "V-")):
+            self.skip(sym, "h_exit_scope", "this sleeve needs its exit recipe")
             return False
-        if plan is not None:
+        v_quote = (fixed or {}).get("v_quote")
+        if v_quote is not None or (bundle_cid or "").startswith("V-") or (isinstance(plan, dict) and plan.get("name") == V_EXIT_POLICY):
+            try:
+                px, pct = D(plan["tp_px"]), D(fixed["v_risk_pct"])
+                valid = (plan["name"] == V_EXIT_POLICY and set(plan) == {"name", "tp_px"}
+                         and self.v_enabled and px.is_finite() and px > 0 and pct == D(self.strategy.cfg.v_risk_pct)
+                         and v_quote["g"] == 5 and v_quote["sym"] == sym and sym in BUNDLE_SYMBOLS
+                         and v_quote["cid"] == bundle_cid and v_quote["sd"] == side
+                         and v_quote["i"] == T // 60_000 and v_quote["info"]["confirmed"] < v_quote["i"]
+                         and D(v_quote["info"]["atr"]) > 0 and D(v_quote["e"]) > 0
+                         and D(v_quote["tp"]) == px and D(v_quote["sl"]) == D(fixed["stop_px"])
+                         and (bundle_cid or "").startswith(f"V-{sym}-") and side in (-1, 1)
+                         and fixed["lev"] == 5 and self.cfg.entry_mode == "market" and self.cfg.take_profit)
+            except (KeyError, TypeError, ArithmeticError, ValueError):
+                valid = False
+            if not valid:
+                self.skip(sym, "h_exit_scope", "V needs an enabled AVWAP GTX quote and its frozen exit recipe")
+                return False
+            if self.strategy.cfg.v_dedicated_account is not True:
+                self.skip(sym, "v_shared_account", "V 전용 계좌 확인 전 선행 손절·GTX 제출 보류")
+                return False
+            if (v_quote["info"]["confirmed"] <= self.meta.get("v_filled", {}).get(sym, -1)
+                    or T // 60_000 <= self.meta.get("v_attempt", {}).get(sym, -1)):
+                return False
+        elif plan is not None:
             from .strategies.bundle_v5_core import B_EXIT_TERMS, H_EXIT_V2_TERMS, M_EXIT_TERMS, R_EXIT_TERMS
             comp = ("H" if plan == H_EXIT_V2_TERMS else "R" if plan in R_EXIT_TERMS.values()
                     else "M" if plan in M_EXIT_TERMS.values() else "B" if plan in B_EXIT_TERMS.values() else None)
@@ -1304,6 +1537,8 @@ class V6Engine:
         try:
             row = pos.get(sym) if isinstance(pos, dict) else None
             lev_now = row.get("leverage") if isinstance(row, dict) else None
+            if v_quote:
+                v_flat_ms = self.now_ms()
             if lev_now is None:
                 err, pos = f"{sym} missing from positions", None
             elif lev_now != sz.lev:                         # skip the call when already set (entry latency)
@@ -1356,6 +1591,8 @@ class V6Engine:
             self.skip(sym, sz.cap_label, f"open {sum(b['risk_frac'] for b in book):.4%} + {sz.risk_frac:.4%}")
             return False
         cid = self.cid(sym, T)
+        if v_quote:
+            cid += "v"
         intent = {"sym": sym, "cid": cid, "T": T, "side": side, "model_id": model_id if model_id is not None else T,
                   "signal_px": str(signal_px) if signal_px is not None else None, "stop_dist": str(stop_dist), "ref": str(ref), "qty": str(sz.qty),
                   "lev": sz.lev, "mmr": sz.mmr, "risk_frac": sz.risk_frac, "risk_pct_used": sz.risk_pct_used,
@@ -1368,8 +1605,17 @@ class V6Engine:
         # PRE-ARM: a reduceOnly STOP_MARKET for the planned qty is live on the exchange BEFORE the entry is sent, so
         # there is no instant between fill and stop without exchange-side protection (closePosition stops cannot be
         # placed without a position: -4509). Not confirmed → no entry.
+        if v_quote:
+            intent["v_quote"] = v_quote
+            intent["v_flat_ms"] = v_flat_ms
+            self.meta.setdefault("v_attempt", {})[sym] = T // 60_000
+            self.st["intents"][cid] = intent
+            self.save()  # ownership of the pre-arm survives a crash before the GTX exists
         pre = self._prearm(sym, sz.stop_px, sz.qty, cid, side)
         if pre is None:
+            if v_quote:
+                self._postonly_abandon(sym, cid, intent, "stop_prearm", "V pre-arm not confirmed")
+                return False
             self.skip(sym, "stop_prearm", f"protective stop {sz.stop_px} not confirmed → entry not sent")
             return False
         intent["prearm"] = pre["id"]
@@ -1378,7 +1624,7 @@ class V6Engine:
                       same_side_open=sum(1 for b in book if b["side"] == side))
         self.st["intents"][cid] = intent
         self.save()                                         # journal the intent BEFORE sending
-        if self.cfg.entry_mode == "postonly_timeout":
+        if v_quote or self.cfg.entry_mode == "postonly_timeout":
             return self._postonly_start(sym, side, sz, cid, intent, pre)
         try:
             o = self.submit_market(sym, "BUY" if side > 0 else "SELL", sz.qty, cid, reduce_only=False)
@@ -1523,11 +1769,21 @@ class V6Engine:
              "planned_qty": intent["qty"], "stop_seq": 0, "exit_seq": 0}
         j.update({k: intent.get(k) for k in LOG_INTENT_KEYS},                 # live log only: copied at entry
                  signal_ms=intent.get("model_id", intent["T"]), entry_fill_ms=o.get("update_time") or None)
-        if self.line is not None and intent.get("bundle_cid"):
+        if (self.line is not None or self.meta.get("v_ever_enabled") or _v_exit(intent)) and intent.get("bundle_cid"):
             j["bundle_cid"] = intent["bundle_cid"]
         if "h_exit" in intent:
             j["h_exit"] = dict(intent["h_exit"])
             j["stop_px_entry"] = str(stp)  # a delayed entry recovery can adopt TPs after the first trail update
+        if intent.get("v_quote"):
+            first_ms = intent["v_fill_ms"]
+            j.update(v_quote=intent["v_quote"], v_flat_ms=intent.get("v_flat_ms", intent["order_ms"]),
+                     v_flat_trade_id=intent.get("v_flat_trade_id"), stop_seq=int(intent.get("stop_seq", 0)),
+                     entry_mode="postonly", opened_ms=first_ms,
+                     entry_fill_ms=first_ms, model_entry_open=first_ms // 60_000 * 60_000)
+            if intent.get("v_mixed"):
+                j["v_mixed"] = True
+            filled = self.meta.setdefault("v_filled", {})
+            filled[sym] = max(intent["v_quote"]["info"]["confirmed"], filled.get(sym, -1))
         self.st["pos"][sym] = j
         self.save()
         self._bundle_order_event("fill", intent, fill_qty=j["entry_qty"], price=j["entry_px"])
@@ -1588,12 +1844,12 @@ class V6Engine:
 
     def _cancel_quiet(self, sym, o):
         try:
-            self.x("cancel", sym, o)
+            return self.x("cancel", sym, o)
         except ExchangeError as e:
             log.error("%s cancel %s failed (reconcile retries): %s", sym, o.get("client_id"), e)
 
     def _prearm(self, sym, stop_px, qty, cid, side: int = 1) -> dict | None:
-        if sym not in self._static_symbols:
+        if sym not in self._static_symbols or self.v_enabled:
             self.meta.setdefault("cleanup_due", {})[sym] = [f"{cid}p"]
             self.save()                                     # crash before the entry intent: still inspect this symbol
         try:
@@ -1628,6 +1884,8 @@ class V6Engine:
                 log.error("%s closePosition stop attempt %d: %s", sym, attempt + 1, e)
             try:
                 oo = self.x("open_orders", sym)
+                if j.get("v_quote"):
+                    oo = [o for o in oo if o["client_id"] in self._bundle_order_ids(sym)]
                 side_amt = amt if int(j.get("side", 1)) > 0 else -amt
                 cp = self.find_stop(side_amt, [o for o in oo if o["close_position"]])
                 if cp:
@@ -1652,6 +1910,8 @@ class V6Engine:
     # ───────────────────────── take profit / breakeven (qrmtf) ─────────────────────────
     def _tp_levels(self, sym, j):
         s, rules = int(j.get("side", 1)), self.rules[sym]
+        if _v_exit(j):
+            return _tick_near(D(j["h_exit"]["tp_px"]), rules.tick_size), D(j["qty"]), None, Decimal(0)
         e = D(j["entry_px"])
         r = abs(e - D(j.get("stop_px_entry") or j["stop_px"]))
         rnd = "up" if s > 0 else "down"                           # TP never closer than k·R
@@ -1674,6 +1934,22 @@ class V6Engine:
         rev = (j.get("tp_revisions", {}).get(leg, {}).get("rev", 0) if revision is None else revision)
         return f"{j['cid']}{leg}" + (f"r{rev}" if rev else "")
 
+    def _tp_status(self, sym, j, cid):
+        if not _v_exit(j):
+            return self.x("algo_order", sym, cid)
+        order = self.x("get_order", sym, cid)
+        if order and order.get("executed_qty") is None:
+            if order.get("client_id") != cid or order.get("id") in (None, "", "None"):
+                raise ExchangeError("V TP identity unconfirmed")
+            rows = self._dedupe_trade_ids(self._journal_trades(sym, j))
+            fills = [r for r in rows if str(r["order_id"]) == str(order["id"])]
+            qty = sum((r["qty"] for r in fills), D(0))
+            if (any(not self._fill_id(r) or r["side"] != self._cs(j) for r in fills)
+                    or (not qty and order["status"] in ("FILLED", "PARTIALLY_FILLED"))):
+                raise ExchangeError("V TP fills unconfirmed")
+            order = dict(order, executed_qty=qty)
+        return order
+
     def _place_tp(self, sym, j, which, px, qty, *, allow_market=True) -> bool:
         """reduceOnly TAKE_PROFIT_MARKET. Price already beyond it → reduceOnly market for that qty. TP1 and TP2 trigger
         on the last price (CONTRACT_PRICE, TA 2026-11-02: last-price klines reached 2R without a mark-price TP2 fill);
@@ -1681,6 +1957,13 @@ class V6Engine:
         when missing, by client id, so never duplicated)."""
         if which in j.get("tp_market_cids", {}):
             return False                                    # a through-price MARKET already sent; reconcile its id
+        if _v_exit(j):
+            try:
+                self.x("limit_gtc", sym, self._cs(j), qty, px, self._tp_cid(j, which), reduce_only=True)
+                return True
+            except ExchangeError as e:
+                log.error("%s V limit TP placement unresolved (%s), reconciling the journalled ID", sym, e)
+                return False
         try:
             self.x("take_profit", sym, self._cs(j), px, self._tp_cid(j, which), qty, working_type="CONTRACT_PRICE")
             return True
@@ -1732,11 +2015,12 @@ class V6Engine:
             return
         try:
             mcid = j.get("tp_market_cids", {}).get("t1")
-            st = self.x("get_order", sym, mcid) if mcid else self.x("algo_order", sym, self._tp_cid(j, "t1"))
+            st = self.x("get_order", sym, mcid) if mcid else self._tp_status(sym, j, self._tp_cid(j, "t1"))
         except ExchangeError as e:
             log.error("%s whole TP1 status unreadable (%s) → reason from the exit legs", sym, e)
             return
-        if st and st["executed_qty"] >= D(tp.get("q1") or "0") > 0:   # a partly filled TP is not "TP1 done" (no BE arm)
+        prior = D(j.get("tp_revisions", {}).get("t1", {}).get("filled", 0)) if _v_exit(j) else Decimal(0)
+        if st and prior + st["executed_qty"] >= D(tp.get("q1") or "0") > 0:
             j.update(exit_fill="take_profit", tp1_done=True)
             self.save()
 
@@ -1791,7 +2075,13 @@ class V6Engine:
             qty = min(abs(amt), D(tp[qkey]) - prior)
             if cid in cids:
                 order = next(o for o in orders if o["client_id"] == cid)
-                if (self._is_own_reducing(order) and order["type"] == "TAKE_PROFIT_MARKET"
+                if _v_exit(j):
+                    filled = D(order.get("executed_qty") or 0)
+                    if (self._is_own_reducing(order) and (order["type"] != "LIMIT" or order["side"] != self._cs(j)
+                            or D(order.get("price") or 0) != D(tp[key])
+                            or D(order.get("qty") or 0) - filled != min(abs(amt), D(tp[qkey]) - prior - filled))):
+                        self._cancel_quiet(sym, order)
+                elif (self._is_own_reducing(order) and order["type"] == "TAKE_PROFIT_MARKET"
                         and (D(order["stop_price"]) != D(tp[key]) or D(order.get("qty") or 0) != qty
                              or order["side"] != self._cs(j))):
                     self._cancel_quiet(sym, order)            # never replace until found absent in a fresh snapshot
@@ -1799,7 +2089,7 @@ class V6Engine:
             if leg in j.get("tp_market_cids", {}):
                 continue                                    # _exit_fills reconciles the durable market client id
             try:
-                status = self.x("algo_order", sym, cid)
+                status = self._tp_status(sym, j, cid)
                 # Legacy exits can restore an untriggered TP using the same conditional ID when two open
                 # snapshots omit it but the history still says NEW. Never promote that conflict to a MARKET.
                 conflict = bool(status and status.get("status") == "NEW" and not status["executed_qty"]
@@ -1820,14 +2110,14 @@ class V6Engine:
             if fresh != amt:
                 self._dirty = True
                 return
-            if expired_child:
+            if expired_child or (_v_exit(j) and status and status["status"] in TERMINAL_ORDER):
                 if not j.get("pos_entry") or D((positions.get(sym) or {}).get("entry") or 0) != D(j["pos_entry"]):
                     return                                  # position was reopened or its identity cannot be confirmed
                 revisions = j.setdefault("tp_revisions", {})
                 revisions[leg] = {"rev": revisions.get(leg, {}).get("rev", 0) + 1, "filled": str(prior)}
                 self.save()                                 # the consumed conditional ID belongs to the expired child
             self._place_tp(sym, j, leg, D(tp[key]), qty, allow_market=not conflict)
-        if j.get("tp1_done") and tp.get("tp1") and not j.get("be_done"):
+        if j.get("tp1_done") and tp.get("tp1") and not j.get("be_done") and not _v_exit(j):
             self._move_stop_be(sym, j, amt, orders, mk)
 
     def _exit_fills(self, sym, j, amt, orders):
@@ -1856,11 +2146,12 @@ class V6Engine:
             if self.now_ms() < check.get("next_ms", 0):
                 continue
             try:
-                st = self.x("get_order", sym, market) if market else self.x("algo_order", sym, c)
+                st = (self.x("get_order", sym, market) if market else self._tp_status(sym, j, c) if leg
+                      else self.x("algo_order", sym, c))
                 if leg and st:
                     self._log_protection(sym, j, leg, dict(event="tp_lookup", leg=leg, client_id=market or c,
-                        order_path="market" if market else "conditional", status=st.get("status"),
-                        child_status=st.get("order_status"), order_id=st.get("id") if market else st.get("order_id"),
+                        order_path="market" if market else "limit" if _v_exit(j) else "conditional", status=st.get("status"),
+                        child_status=st.get("order_status"), order_id=st.get("id") if market or _v_exit(j) else st.get("order_id"),
                         executed_qty=str(st["executed_qty"])))
                 if market and st and st.get("status") in self.STOP_GONE and st["executed_qty"] == 0:
                     j["tp_market_cids"].pop(leg)
@@ -2009,19 +2300,172 @@ class V6Engine:
         bk = self.x("book", sym)
         return D(bk["bid"]) if side > 0 else D(bk["ask"])
 
+    def _withdraw_v(self, cid, it, reason):
+        it["withdraw"] = reason
+        self.save()  # a lost cancel ACK or restart must not make this quote eligible again
+        if self.ban_left():
+            return
+        if reason == "stop_gone":
+            final = self._send_v_cancel(cid, it)
+            if self._v_order_matches(it, final) and final["status"] in TERMINAL_ORDER:
+                self._poll_v_order(it["sym"], cid, it, final)
+                return
+        self.poll_postonly(only=cid)
+
+    def _send_v_cancel(self, cid, it):
+        """Cancel the journalled GTX by its exact client ID even if order queries are down."""
+        if cid == self.cid(it["sym"], it["T"]) + "v" and it["pending"]["ocid"] == cid + "L0":
+            return self._cancel_quiet(it["sym"], {"kind": "std", "id": None, "client_id": cid + "L0"})
+
+    def _consume_v_setup(self, sym, confirmed):
+        consumed = self.meta.setdefault("v_filled", {})
+        consumed[sym] = max(consumed.get(sym, -1), confirmed)
+        for cid, window in list(self.meta.get("v_working", {}).items()):
+            if window["sym"] == sym and window["confirmed"] <= consumed[sym]:
+                del self.meta["v_working"][cid]
+
+    def _v_track_working(self, it, order):
+        conf = it["v_quote"]["info"]["confirmed"]
+        if conf <= self.meta.get("v_filled", {}).get(it["sym"], -1):
+            return
+        windows = self.meta.setdefault("v_working", {})
+        cid = it["cid"]
+        if cid not in windows:
+            if order["status"] not in ("NEW", "PARTIALLY_FILLED", "CANCELED"):
+                return  # an immediate post-only expiry was never executable
+            windows[cid] = dict(sym=it["sym"], side=it["side"], confirmed=conf, price=it["pending"]["price"],
+                                first=it["pending"]["placed_ms"] // 60_000)
+            self.save()
+        if order["status"] in TERMINAL_ORDER and "last" not in windows[cid]:
+            windows[cid]["last"] = (order.get("update_time") or self.now_ms()) // 60_000
+            if windows[cid]["last"] < windows[cid]["first"]:
+                del windows[cid]
+            self.save()
+
+    def _v_closed_bar(self, sym, minute, low, high):
+        for cid, w in list(self.meta.get("v_working", {}).items()):
+            if w["sym"] != sym or not w["first"] <= minute <= w.get("last", minute):
+                continue
+            touched = D(low) <= D(w["price"]) if w["side"] > 0 else D(high) >= D(w["price"])
+            if touched:
+                self._consume_v_setup(sym, w["confirmed"])
+                self.save()
+                it = self.st["intents"].get(cid)
+                if it:
+                    self._withdraw_v(cid, it, "first_touch")
+                return
+            if w["first"] == minute:
+                w["first"] += 1
+                if w["first"] > w.get("last", w["first"]):
+                    del self.meta["v_working"][cid]
+                self.save()
+
+    def v_closed_minutes(self, market, end):
+        """Recover missed closed contract bars, including a GTX cancelled before its candle closed."""
+        unresolved = set()
+        for cid, w in list(self.meta.get("v_working", {}).items()):
+            if w["confirmed"] + V_LIFE < end:
+                self.meta["v_working"].pop(cid, None)
+                self.save()
+                continue
+            while cid in self.meta["v_working"] and w["first"] < end:
+                i = w["first"]
+                try:
+                    b = market.bar(w["sym"], i)
+                    if not b or b.get("t") != i or b.get("forming") or not b.get("ok", True):
+                        raise ValueError("incomplete closed contract bar")
+                    self._v_closed_bar(w["sym"], i, b["l"], b["h"])
+                except Exception as e:
+                    log.warning("%s V active quote awaits minute %s: %s", w["sym"], i, e)
+                    unresolved.add((w["sym"], w["confirmed"]))
+                    break
+        return unresolved
+
+    def withdraw_v_orders(self, reason):
+        """Withdraw journalled entry orders, including fills racing cancellation. Keep their exits."""
+        pending = {cid: it for cid, it in self.st["intents"].items() if it.get("v_quote") and it.get("pending")}
+        for cid, it in pending.items():
+            self._withdraw_v(cid, it, reason)
+        return [cid for cid in pending if cid in self.st["intents"]]
+
+    def shutdown_v_orders(self):
+        for attempt in range(max(1, self.cfg.query_retries)):
+            remaining = self.withdraw_v_orders("shutdown")
+            if not remaining:
+                return
+            if attempt + 1 < self.cfg.query_retries:
+                self.sleep(self.cfg.query_delay_s)
+        self.alert("V 종료 시 대기 주문 취소 미확인", ", ".join(remaining))
+        self.save()
+
+    def _refresh_v_quotes(self, intents, T):
+        """Compare this minute's executable terms to each live GTX before admitting replacements."""
+        desired = {it["sym"]: it for it in intents if (it.get("fixed") or {}).get("v_quote")
+                   and (T is None or it["T"] == T)}
+        retained = set()
+        for cid, pending in list(self.st["intents"].items()):
+            old = pending.get("v_quote")
+            if not old or not pending.get("pending"):
+                continue
+            sym = pending["sym"]
+            it = desired.get(sym)
+            if (it and self.v_enabled and self.strategy.cfg.v_dedicated_account is True
+                    and self.entries_allowed() and not pending.get("withdraw")
+                    and old["info"]["confirmed"] > self.meta.get("v_filled", {}).get(sym, -1)
+                    and it["T"] // 60_000 == self.now_ms() // 60_000):
+                q = it["fixed"]["v_quote"]
+                order = None
+                if all(q[k] == old[k] for k in ("e", "sl", "tp", "sd")) and q["info"]["confirmed"] == old["info"]["confirmed"]:
+                    try:
+                        order = self.x("get_order", sym, pending["pending"]["ocid"])
+                    except ExchangeError:
+                        pass
+                if (self._v_order_matches(pending, order) and order["status"] == "NEW"
+                        and order.get("executed_qty") == 0 and order["orig_qty"] == D(it["fixed"]["qty"])):
+                    pending["renewed_ms"] = it["T"]
+                    pending["v_quote"] = q | {"cid": old["cid"], "i": old["i"]}
+                    retained.add(sym)
+                    self.save()
+                    continue
+            self._withdraw_v(cid, pending, "quote_changed" if it else "quote_withdrawn")
+        return [it for it in intents if not (it.get("fixed") or {}).get("v_quote")
+                or (it is desired.get(it["sym"]) and it["sym"] not in retained)]
+
     def _postonly_start(self, sym, side, sz, cid, intent, pre) -> bool:
-        for attempt in range(2):
+        quote = intent.get("v_quote")
+        for attempt in range(1 if quote else 2):
             ocid = f"{cid}L{attempt}"
             try:
-                px = self._postonly_px(sym, side)
+                px = D(quote["e"]) if quote else self._postonly_px(sym, side)
+                if quote:
+                    armed = self._v_prearmed(intent, self.x("open_orders", sym))
+                    # Last indexed fill BEFORE the final flat snapshot. A round trip ending at this
+                    # millisecond must not enter the ownership replay as an isolated sale.
+                    since = self.now_ms()
+                    fills = self.x("user_trades", sym, since - 60_000, complete=True)
+                    intent["v_flat_trade_id"] = max((int(f["trade_id"]) for f in fills
+                                                     if str(f.get("trade_id")).isdigit()), default=None)
+                    intent["v_flat_ms"] = since
+                    amt = self._row_amt(self.x("positions", (sym,)), sym)
+                    if amt != 0 or not armed:
+                        if amt is not None and amt:
+                            self._v_mixed_alert(sym, intent, amt, D(0))
+                        self._postonly_abandon(sym, cid, intent, "v_preflight", "position or pre-arm changed before GTX")
+                        return False
                 if self.line is not None and self.line.trades:
                     sized = replace(sz, risk_usdt=abs(px - sz.stop_px) * sz.qty, margin=px * sz.qty / sz.lev)
-                    if not self.line.allows_bundle(sym, side, sized, self.x("account"),
+                    acct = self.x("account")
+                    if quote and self._v_daily_guard_active():
+                        self._check_v_account(acct)
+                    if not self.line.allows_bundle(sym, side, sized, acct,
                                                    self.x("positions", self.line.symbols), exclude_intent=cid):
                         self._postonly_abandon(sym, cid, intent, "line_reserved", f"post-only price {px}")
                         return False
             except ExchangeError as e:
                 self._postonly_abandon(sym, cid, intent, "postonly_quote_unavailable", str(e)[:120])
+                return False
+            if quote and (quote["i"] != self.now_ms() // 60_000 or not self.entries_allowed()):
+                self._postonly_abandon(sym, cid, intent, "quote_expired", "GTX no longer admissible after pre-arm")
                 return False
             intent["pending"] = {"ocid": ocid, "price": str(px), "placed_ms": self.now_ms(), "filled": "0",
                                  "timeout_s": self.cfg.postonly_timeout_s}
@@ -2030,10 +2474,10 @@ class V6Engine:
             try:
                 o = self.x("limit_postonly", sym, "BUY" if side > 0 else "SELL", sz.qty, px, ocid)
             except OrderRejected as e:
-                if e.code in self.UNKNOWN_OUTCOME_CODES and intent.get("bundle_cid"):
+                if (e.code in self.UNKNOWN_OUTCOME_CODES or (quote and e.code == -4116)) and intent.get("bundle_cid"):
                     self._hold_order(intent, "postonly_submit_unknown")
                     return True
-                if e.code == -5022 and attempt == 0:
+                if not quote and e.code == -5022 and attempt == 0:
                     log.info("%s post-only refused (would take) → one resubmit at the fresh quote", sym)
                     continue
                 self._postonly_abandon(sym, cid, intent, "postonly_rejected" if e.code == -5022 else "entry_rejected",
@@ -2044,24 +2488,45 @@ class V6Engine:
                     self._hold_order(intent, type(e).__name__)
                 log.error("%s post-only submit outcome unknown (%s) → resolved by order id", sym, e)
                 return True
-            if intent.get("bundle_cid") and (not o or o.get("client_id") != ocid):
+            if intent.get("bundle_cid") and (not o or o.get("client_id") != ocid or (quote and not self._v_order_matches(intent, o))):
                 self._hold_order(intent, "postonly_response_inconsistent")
                 return True
-            if o.get("status") == "EXPIRED" and o["executed_qty"] <= 0:   # some venues expire instead of -5022
+            if not quote and o.get("status") == "EXPIRED" and o["executed_qty"] <= 0:   # some venues expire instead of -5022
                 if attempt == 0:
                     continue
-                self._postonly_abandon(sym, cid, intent, "postonly_rejected", "GTX expired twice")
+                self._postonly_abandon(sym, cid, intent, "postonly_rejected", "GTX expired")
                 return False
             self._bundle_order_event("order_ack", intent, order_id=ocid, exchange_status=o.get("status"))
             intent["pending"]["order_id"] = o["id"]
             self.save()
             log.info("%s post-only entry %s %s @ %s (timeout %ss)", sym, ocid, sz.qty, px, self.cfg.postonly_timeout_s)
-            self.poll_postonly(only=cid)                    # a fill already in the response is handled now
+            if quote:
+                self._poll_one(cid, intent, order=o)
+            else:
+                self.poll_postonly(only=cid)
             return True
         return False
 
     def _postonly_abandon(self, sym, cid, intent, why, detail):
         """Nothing filled: cancel the pre-arm (and any order of this entry still open), drop the intent."""
+        if intent.get("v_quote"):
+            # Called only before send, after a definitive refusal, or after authenticated terminal zero.
+            # Keep the journal until the exact pre-arm is confirmed gone, including on static symbols.
+            intent["v_cleanup"] = why
+            self.save()
+            try:
+                if not self._remove_v_stops(sym, cid, self.x("open_orders", sym)):
+                    return
+            except ExchangeError:
+                return
+            self._bundle_order_event("order_unfilled", intent, reason=why)
+            self.st["intents"].pop(cid, None)
+            if (self.blocks.get(UNKNOWN_ORDER) == cid or why == "v_not_sent") and not any(
+                    not r.get("pending") or r.get("hold_reason") for r in self.st["intents"].values()):
+                self.unblock(UNKNOWN_ORDER)
+            self.save()
+            self.skip(sym, why, detail)
+            return
         if why != "postonly_quote_unavailable" or intent.get("pending"):
             self._bundle_order_event("order_unfilled", intent, reason=why)
         try:
@@ -2086,7 +2551,8 @@ class V6Engine:
         # finished closing / recording it) says nothing about this one, which was refused: free its slot, or the model
         # would manage a position that does not exist and block the symbol until its own stop / time limit.
         other = (j is not None and intent.get("bundle_cid") and intent.get("model_id") is not None
-                 and j.get("model_entry_open") != intent["model_id"])
+                 and (j.get("model_entry_open") != intent["model_id"]
+                      or (j.get("v_quote") and j["bundle_cid"] != intent["bundle_cid"])))
         if hook is not None and (j is None or other):
             try:
                 hook(sym, intent.get("bundle_cid"), why, self)
@@ -2095,20 +2561,31 @@ class V6Engine:
             except Exception:  # noqa: BLE001
                 log.exception("%s on_entry_failed", sym)
 
-    def poll_postonly(self, only=None):
+    def poll_postonly(self, only=None, *, scheduled=False):
         for cid, it in list(self.st["intents"].items()):
             if not it.get("pending") or (only is not None and cid != only):
                 continue
+            if scheduled and it.get("v_quote"):
+                if it.get("v_mixed") or it.get("v_stop_gone") or it.get("v_exit_retry"):
+                    interval = 0
+                else:
+                    interval = self.cfg.reconcile_s if it.get("withdraw") else 30
+                if self.clock() - self._v_poll_at.get(it["sym"], -1e18) < interval:
+                    continue
             try:
                 self._poll_one(cid, it)
             except ExchangeError as e:
                 log.error("%s post-only poll failed (%s) → next tick (pre-arm / stop stays)", it["sym"], e)
+                if it.get("v_mixed") or it.get("v_stop_gone"):
+                    self.alert(f"{it['sym']} V 잔여 주문 회수·보호 재시도", str(e))
 
     def _cancel_entry(self, sym, it):
         """Cancel the resting post-only entry order; True once the exchange shows it no longer working."""
         pd_ = it["pending"]
         try:
-            self.x("cancel", sym, {"kind": "std", "id": pd_.get("order_id"), "client_id": pd_["ocid"]})
+            ack = self.x("cancel", sym, {"kind": "std", "id": pd_.get("order_id"), "client_id": pd_["ocid"]})
+            if it.get("v_quote") and self._v_order_matches(it, ack) and ack["status"] in TERMINAL_ORDER:
+                return ack, True
         except ExchangeError as e:
             log.error("%s cancel of the post-only entry failed (%s) → retried", sym, e)
         o = self.x("get_order", sym, pd_["ocid"])
@@ -2122,9 +2599,645 @@ class V6Engine:
             return o, False
         return o, o is None or o["status"] not in ("NEW", "PARTIALLY_FILLED")
 
-    def _poll_one(self, cid, it):
+    @staticmethod
+    def _v_prearmed(it, orders):
+        return any(o.get("client_id") == it["cid"] + "p" and str(o.get("id")) == str(it["prearm"])
+                   and o.get("type") == "STOP_MARKET" and o.get("side") == ("SELL" if it["side"] > 0 else "BUY")
+                   and o.get("working_type") == "MARK_PRICE" and o.get("reduce_only") and not o.get("close_position")
+                   and o.get("stop_price") == D(it["stop_abs"]) and o.get("qty") == D(it["qty"]) for o in orders)
+
+    def _v_order_matches(self, it, o):
+        pd = it["pending"]
+        return (o is not None and it["cid"] == self.cid(it["sym"], it["T"]) + "v"
+                and pd["ocid"] == it["cid"] + "L0" and o.get("client_id") == pd["ocid"]
+                and o.get("id") not in (None, "", "None") and str(pd.get("order_id", o["id"])) == str(o["id"])
+                and o.get("orig_qty") == D(it["qty"]) and o.get("price") == D(pd["price"])
+                and o.get("symbol") == it["sym"] and o.get("side") == ("BUY" if it["side"] > 0 else "SELL")
+                and o.get("reduce_only") is False and o.get("type") == "LIMIT" and o.get("time_in_force") == "GTX"
+                and o.get("status") in TERMINAL_ORDER | {"NEW", "PARTIALLY_FILLED"})
+
+    def _indexed_v_quantity(self, it, order):
+        rows = self.x("user_trades", it["sym"], it["order_ms"] - 60_000, complete=True)
+        fills = [r for r in self._dedupe_trade_ids(rows) if str(r["order_id"]) == str(order["id"])]
+        if any(r["side"] != order["side"] or not self._fill_id(r) for r in fills):
+            raise ExchangeError("V entry fill identity unconfirmed")
+        return sum((r["qty"] for r in fills), D(0))
+
+    def _v_execution(self, it, order):
+        """Only authenticated exchange identity and cumulative executions can retire a V intent."""
+        if not self._v_order_matches(it, order):
+            self._hold_order(it, "v_order_identity")
+            return None
+        pd = it["pending"]
+        pd["order_id"] = order["id"]
+        qty = order.get("executed_qty")
+        pd["orig_qty"] = str(order["orig_qty"])
+        observed = max(D(pd["filled"]), D(pd.get("observed_qty", 0)))
+        if qty is not None and (not D(qty).is_finite() or D(qty) < 0):
+            self._hold_order(it, "v_cumulative_fill_unconfirmed")
+            return None
+        if qty is None:
+            pd["qty_unknown"] = True
+            self.save()
+        disputed_zero = qty == 0 and pd.get("qty_unknown") and order["status"] in TERMINAL_ORDER
+        if qty is None or qty < observed or (it.get("v_trade_seen") and not qty) or disputed_zero:
+            qty = self._indexed_v_quantity(it, order)
+            if not qty:
+                pre = self.x("algo_order", it["sym"], it["cid"]+"p") if disputed_zero else None
+                if (not disputed_zero or it.get("v_trade_seen") or observed or not pre
+                        or pre.get("status") not in ("NEW", "CANCELED", "EXPIRED")
+                        or pre.get("executed_qty") != 0 or self._row_amt(self.x("positions", (it["sym"],)), it["sym"]) != 0):
+                    self._hold_order(it, "v_fill_ledger_incomplete")
+                    return None
+        qty = D(qty)
+        if (not qty.is_finite() or not observed <= qty <= D(it["qty"]) or
+                (order["status"] == "FILLED" and qty != D(it["qty"])) or
+                (order["status"] == "PARTIALLY_FILLED" and qty == 0)):
+            self._hold_order(it, "v_cumulative_fill_unconfirmed")
+            return None
+        if qty > observed:
+            pd["observed_qty"] = str(qty)
+            self._consume_v_setup(it["sym"], it["v_quote"]["info"]["confirmed"])
+            self.save()
+        return dict(order, executed_qty=qty)
+
+    def _absent_v_order(self, cid, it):
+        pd, sym = it["pending"], it["sym"]
+        self._hold_order(it, "postonly_order_not_found")
+        if (pd.get("order_id") or D(pd["filled"]) or it.get("v_fill_ms") or it.get("v_trade_seen")
+                or self.st["pos"].get(sym) or cid != self.cid(sym, it["T"]) + "v" or pd["ocid"] != cid + "L0"):
+            return
+        flat = self._row_amt(self.x("positions", (sym,)), sym) == 0
+        orders = self.x("open_orders", sym)
+        if (not flat or any(o["client_id"] == pd["ocid"] for o in orders)
+                or not self._v_absence_trades_explained(sym, cid, pd)):
+            if pd.pop("absent", None):
+                self.save()
+            return
+        now = self.now_ms()
+        seen = pd.setdefault("absent", {"first": now, "last": None, "count": 0})
+        if seen["last"] != now:
+            seen.update(last=now, count=seen["count"] + 1)
+            self.save()
+        if seen["count"] >= 3 and now - seen["first"] >= 180_000:
+            self._postonly_abandon(sym, cid, it, "v_not_sent", pd["ocid"] + " 미전송")
+
+    def _v_absence_trades_explained(self, sym, cid, pd):
+        rows = self.x("user_trades", sym, pd["placed_ms"], complete=True)
+        for oid in {r.get("order_id") for r in rows}:
+            if not oid:
+                return False
+            order = self.x("get_order_by_id", sym, oid)
+            if (not order or str(order.get("id")) != str(oid) or not order.get("client_id")
+                    or order["client_id"].startswith(cid)):
+                return False
+        if rows:
+            pre = self.x("algo_order", sym, cid+"p")
+            if not pre or pre.get("status") not in ("NEW", "CANCELED", "EXPIRED"):
+                return False
+        return True
+
+    def _poll_v_order(self, sym, cid, it, order):
+        if not self._v_order_matches(it, order):
+            self._hold_order(it, "v_order_identity")
+            return
+        self._v_track_working(it, order)
+        try:
+            o = self._v_execution(it, order)
+        except ExchangeError:
+            o = None
+            self._hold_order(it, "v_fill_history_unavailable")
+        if o is None:
+            # Unknown quantity cannot retire an intent. A verified working entry can still be withdrawn.
+            if order["status"] not in TERMINAL_ORDER:
+                it["withdraw"] = it.get("withdraw") or "v_unknown_execution"
+                self.save()
+                self._cancel_entry(sym, it)
+            return
+        live = o["status"] not in TERMINAL_ORDER
+        if live:
+            reason = it.get("withdraw")
+            if o["executed_qty"]:
+                reason = "first_fill"
+            else:
+                try:
+                    amt = self._row_amt(self.x("positions", (sym,)), sym)
+                except ExchangeError:
+                    amt = None  # a verified live GTX can still be cancelled without a position snapshot
+                if amt is None:
+                    reason = reason or "position_unconfirmed"
+                elif amt:
+                    reason = "position_changed"
+                    try:
+                        indexed = self._indexed_v_quantity(it, o)
+                        if 0 < indexed <= D(it["qty"]):
+                            o = dict(o, executed_qty=indexed)  # order status lagged the trades and position
+                        elif it.get("v_external_trade"):
+                            self._remove_unsafe_v_exits(sym, it, amt, D(0))
+                    except ExchangeError as e:
+                        self._hold_order(it, "v_position_ownership_unconfirmed")
+                        if it.get("v_external_trade"):
+                            self._remove_unsafe_v_exits(sym, it, amt, o["executed_qty"])
+                        log.warning("%s V entry attribution pending: %s", sym, e)
+                elif (not self.v_enabled or self.strategy.cfg.v_dedicated_account is not True
+                      or self.meta.get("halted") or self.meta.get("peak_dd") or self.in_manual(sym)):
+                    reason = "entry_disabled"
+                elif self.now_ms() >= self.cfg.trade_until_ms or self.now_ms() > (
+                        it.get("renewed_ms", it["T"]) + 60_000 + 1000 * (self.cfg.bar_delay_s + self.cfg.reconcile_s)):
+                    reason = "quote_expired"
+                elif not reason:
+                    bk = self.x("book", sym)
+                    info = it["v_quote"]["info"]
+                    if abs((D(bk["bid"]) + D(bk["ask"])) / 2 - D(info["avwap"])) > D(info["atr"]):
+                        reason = "out_of_range"
+                    elif not self._v_prearmed(it, self.x("open_orders", sym)):
+                        reason = "prearm_missing"
+            if not reason:
+                return
+            it["withdraw"] = reason
+            self.save()
+            if o["executed_qty"]:
+                try:
+                    self._protect_v_fill(sym, cid, it, o, terminal=False)
+                except ExchangeError as e:
+                    log.warning("%s V protection pending: %s", sym, e)
+            final, _ = self._cancel_entry(sym, it)
+            if final is None:
+                return
+            if self._v_order_matches(it, final):
+                self._v_track_working(it, final)
+            o = self._v_execution(it, final)
+            if o is None:
+                return
+            live = o["status"] not in TERMINAL_ORDER
+
+        if not o["executed_qty"]:
+            if not live:
+                self._postonly_abandon(sym, cid, it, it.get("withdraw", "postonly_unfilled"), it["pending"]["ocid"])
+            elif it.get("v_stop_gone") and not it.get("v_mixed"):
+                pos = self.x("positions", (sym,))
+                if self._row_amt(pos, sym) == 0:
+                    self._sync_v_stop(sym, it, self.x("open_orders", sym), o["orig_qty"], exclusive=False)
+            return
+        protected = self._protect_v_fill(sym, cid, it, o, terminal=not live)
+        if live or not protected:
+            if live and (it.get("v_mixed") or (self.st["pos"].get(sym) or {}).get("v_mixed")):
+                it["v_mixed"] = True
+                self.save()
+                self.alert(f"{sym} 혼합 보유 GTX 취소 재시도", it["pending"]["ocid"])
+            return
+        self.st["intents"].pop(cid, None)
+        self.save()
+        self._dirty = True
+        j = self.st["pos"].get(sym)
+        if j and j["cid"] == cid and j.get("closing"):
+            self.close(sym, j["close_reason"])
+
+    def _v_fill_history(self, sym, order_id, start_ms, side, qty, flat_trade_id=None):
+        rows = self._dedupe_trade_ids(self.x("user_trades", sym, start_ms - 60_000, complete=True))
+        own = [r for r in rows if str(r["order_id"]) == str(order_id)]
+        if (not own or sum(r["qty"] for r in own) != qty
+                or any(not self._fill_id(r) or r["side"] != ("BUY" if side > 0 else "SELL") for r in own)):
+            return None
+        first_ms = min(r["time"] for r in own)
+        entry_side = "BUY" if side > 0 else "SELL"
+        earlier = sum((r["qty"] if r["side"] == entry_side else -r["qty"]
+                       for r in rows if r["time"] < min(first_ms, start_ms)), D(0))
+        rows = sorted((r for r in rows if r["time"] >= min(first_ms, start_ms)),
+                      key=lambda r: (r["time"], int(r["trade_id"]) if str(r.get("trade_id")).isdigit() else -1))
+        first = next(i for i, r in enumerate(rows) if str(r["order_id"]) == str(order_id))
+        prior = (r for r in rows[:first] if flat_trade_id is None or not str(r.get("trade_id")).isdigit()
+                 or int(r["trade_id"]) > flat_trade_id)
+        before = sum((r["qty"] if r["side"] == entry_side else -r["qty"] for r in prior), D(0))
+        return VFillHistory(first_ms, sum(r["price"] * r["qty"] for r in own) / qty, before, rows[first:],
+                            flat_trade_id is None and before != 0 and before + earlier == 0)
+
+    def _v_journal_history(self, sym, j):
+        return self._v_fill_history(sym, j["entry_order_id"], j.get("v_flat_ms", j["opened_ms"]),
+                                    j["side"], D(j["entry_qty"]), j.get("v_flat_trade_id"))
+
+    def _v_exposure(self, sym, j, row, history):
+        """Replay from flat. A closing fill consumes V's share first, even if a human later reopens."""
+        entry_id = str(j["entry_order_id"])
+        actual = row["amt"] * j["side"]
+        entry_side = "BUY" if j["side"] > 0 else "SELL"
+        owned, net = D(0), history.before
+        if history.balanced_prior and actual == sum(
+                (r["qty"] if r["side"] == entry_side else -r["qty"] for r in history.rows), D(0)):
+            net = D(0)  # older journals lack the trade-ID watermark; both fills and the position confirm flat
+        others = []
+        for r in history.rows:
+            change = r["qty"] if r["side"] == entry_side else -r["qty"]
+            if str(r["order_id"]) == entry_id:
+                owned += max(D(0), net + change) - max(D(0), net)
+            else:
+                others.append(r)
+                if change < 0:
+                    owned = max(D(0), owned + change)
+            net += change
+        # If a reduction hasn't been indexed yet it could have consumed our share.
+        owned = max(D(0), min(actual, owned - max(D(0), net - actual)))
+        exclusive = (net == owned == actual and (not actual or
+                     abs(D(row.get("entry") or 0) - history.average) < self.rules[sym].tick_size))
+        if exclusive and others:
+            problems = []
+            exits = self._own_exit_order_ids(sym, j, problems)
+            exclusive = not problems and all(str(r["order_id"]) in exits for r in others)
+        return owned, exclusive, net == actual
+
+    def _verify_v_position(self, sym, j, row):
+        history = self._v_journal_history(sym, j)
+        return history is not None and self._v_exposure(sym, j, row, history)[1]
+
+    def _v_mixed_alert(self, sym, record, amt, owned):
+        if not record.get("v_mixed"):
+            record.update(v_mixed=True, v_exit_retry=True)
+            self.save()
+            self.alert(f"{sym} V 포지션 소유 수량 불일치", f"거래소 {amt} · V 확인 수량 {owned} · V 전량 손절 회수")
+
+    def _cancel_v_orders(self, sym, orders):
+        if not orders:
+            return True
+        ids = {o["client_id"] for o in orders}
+        for o in orders:
+            self._cancel_quiet(sym, o)
+        return not any(o["client_id"] in ids for o in self.x("open_orders", sym))
+
+    def _remove_v_stops(self, sym, cid, orders, keep=None):
+        known = self._bundle_order_ids(sym)
+        stale = [o for o in orders if o["client_id"] in known and o["client_id"].startswith(cid)
+                 and o["type"] == "STOP_MARKET" and o["client_id"] != keep]
+        return self._cancel_v_orders(sym, stale)
+
+    def _remove_unsafe_v_exits(self, sym, record, amt, max_owned, orders=None):
+        """An exchange position beyond the last provable V quantity already contains outside exposure."""
+        if amt is None or 0 <= amt * record["side"] <= max_owned:
+            return
+        self._v_mixed_alert(sym, record, amt, max_owned)
+        if orders is None:
+            orders = self.x("open_orders", sym)
+        cap = max(D(0), min(max_owned, amt * record["side"]))
+        self._sync_v_shared_exits(sym, record, orders, cap, install=False)
+
+    def _sync_v_shared_exits(self, sym, j, orders, owned, *, install, stream_row=None):
+        """Reserve the full remaining size of any TP whose cancellation hasn't been confirmed."""
+        cid, known = j["cid"], self._bundle_order_ids(sym)
+        def targets(rows):
+            return [o for o in rows if o["client_id"] in known and o["client_id"].startswith(cid)
+                    and self._is_own_reducing(o) and o["type"] != "STOP_MARKET"]
+        tps = targets(orders)
+        if tps:
+            for o in tps:
+                self._cancel_quiet(sym, o)
+            orders = self.x("open_orders", sym)
+            if install:
+                # A target can fill during DELETE. Use the fresh position AND its execution ledger.
+                try:
+                    row = self.x("positions", (sym,)).get(sym)
+                    history = self._v_journal_history(sym, j) if "entry_order_id" in j else None
+                except ExchangeError:
+                    row, history = None, None
+                if row is None or row.get("amt") is None or history is None:
+                    owned, install = D(0), False
+                    j["v_exit_retry"] = True
+                else:
+                    fresh, _, accounted = self._v_exposure(sym, j, row, history)
+                    if not accounted and stream_row is not None:
+                        # REST can lag the account event. Only reuse its position if the trade ledger
+                        # agrees AND cancelling targets did not execute any more units meanwhile.
+                        for target in tps:
+                            try:
+                                detail = self.x("get_order", sym, target["client_id"])
+                            except ExchangeError:
+                                break
+                            if (not detail or detail.get("client_id") != target["client_id"]
+                                    or str(detail.get("id")) != str(target["id"])
+                                    or target.get("executed_qty") is None
+                                    or detail.get("executed_qty") != target["executed_qty"]):
+                                break
+                        else:
+                            fresh, _, accounted = self._v_exposure(sym, j, stream_row, history)
+                    owned = min(owned, fresh) if accounted else D(0)
+                    install = accounted
+        remaining = targets(orders)
+        cap = owned
+        for o in remaining:
+            if o.get("qty") is None or o.get("executed_qty") is None or o.get("close_position"):
+                cap = D(0)
+                break
+            cap = max(D(0), cap - max(D(0), o["qty"] - o["executed_qty"]))
+        if install and cap > 0:
+            safe_stop = self._sync_v_stop(sym, j, orders, cap, exclusive=False)
+        else:
+            stops = [o for o in orders if o["client_id"] in known and o["client_id"].startswith(cid)
+                     and o["type"] == "STOP_MARKET"]
+            keep = next((o for o in stops if not o["close_position"] and o["reduce_only"] and o["side"] == self._cs(j)
+                         and o.get("working_type") == "MARK_PRICE" and o["stop_price"] == D(j["v_quote"]["sl"])
+                         and o.get("qty") and o["qty"] <= cap), None)
+            stale = [o for o in stops if o is not keep]
+            safe_stop = self._cancel_v_orders(sym, stale)
+        if remaining or not safe_stop or not install:
+            j["v_exit_retry"] = True
+            self.save()
+            self.alert(f"{sym} V 혼합 보유 보호 주문 재시도", f"V 확인 한도 {owned} · TP 예약 후 SL 한도 {cap}")
+            return False
+        j.pop("v_exit_retry", None)
+        return True
+
+    def _sync_v_stop(self, sym, j, orders, qty, exclusive):
+        """Verify price, trigger and coverage on the exchange, including after an earlier stop fired."""
+        px, side, cid = D(j["v_quote"]["sl"]), self._cs(j), j["cid"]
+        def matches(o):
+            return (o["client_id"].startswith(cid) and o["client_id"] in self._bundle_order_ids(sym)
+                    and o["type"] == "STOP_MARKET" and o["side"] == side
+                    and o.get("working_type") == "MARK_PRICE" and o["stop_price"] == px
+                    and not o["close_position"] and o["reduce_only"] and o["qty"] == qty)
+        current = next((o for o in orders if matches(o)), None)
+        if current:
+            clean = self._remove_v_stops(sym, cid, orders, keep=current["client_id"])
+            j["stop_px"] = str(px)
+            j.pop("stop_lost", None)
+            j.pop("v_stop_retry", None)
+            return clean
+        if not exclusive and not self._remove_v_stops(sym, cid, orders):
+            return False  # retry the oversized stop before adding another reducing order
+        seq = int(j.get("stop_seq", 0))
+        j["stop_seq"] = seq + 1
+        self.save()
+        rejected = False
+        try:
+            self.x("stop", sym, side, px, f"{cid}s{seq}", qty=qty)
+        except OrderRejected as e:
+            log.error("%s V stop rejected: %s", sym, e)
+            rejected = True
+        except ExchangeError as e:
+            log.error("%s V stop placement unresolved: %s", sym, e)
+        fresh = self.x("open_orders", sym)
+        current = next((o for o in fresh if matches(o)), None)
+        if not current:
+            j["v_stop_retry"] = True
+            self.save()
+            if rejected and exclusive and not j.get("closing"):
+                j.update(closing=True, close_reason="stop_rejected_after_fill")
+                self.alert(f"{sym} V 손절 거절", f"손절 {px} · 잔여 진입 취소 후 확인 수량 청산")
+                self.save()
+            return False
+        clean = self._remove_v_stops(sym, cid, fresh, keep=current["client_id"])
+        j.update(stop_px=str(px), stop_confirmed_ms=self.now_ms())
+        j.pop("stop_lost", None)
+        j.pop("v_stop_retry", None)
+        self.save()
+        return clean
+
+    def _sync_v_tp(self, sym, j, orders, qty, row):
+        """Size the outstanding reduce-only GTC to the current attributable position, including cancel races."""
+        px = D(j["h_exit"]["tp_px"])
+        tp = j.setdefault("tp", {"tp1": str(px), "q1": str(qty), "tp2": None, "q2": "0"})
+        cid = self._tp_cid(j, "t1")
+        order = next((o for o in orders if o["client_id"] == cid), None)
+        prior = D(j.get("tp_revisions", {}).get("t1", {}).get("filled", 0))
+        if order:
+            if any(order.get(k) is None for k in ("executed_qty", "qty", "price")):
+                detail = self._tp_status(sym, j, cid)
+                if not detail or str(detail.get("id")) != str(order["id"]) or detail.get("orig_qty") is None:
+                    return False
+                order = dict(order, executed_qty=detail["executed_qty"], qty=detail["orig_qty"], price=detail.get("price"))
+            done = order["executed_qty"]
+            if (order["qty"] - done == qty and order["reduce_only"]
+                    and order["side"] == self._cs(j) and order["type"] == "LIMIT" and order.get("price") == px):
+                tp["q1"], j["tp1_done"] = str(prior + done + qty), False
+                return True
+            self._cancel_quiet(sym, order)
+        status = self._tp_status(sym, j, cid)
+        if status is not None:
+            if status.get("client_id") != cid or status.get("status") not in TERMINAL_ORDER:
+                return False
+            prior += status["executed_qty"]
+            rev = j.get("tp_revisions", {}).get("t1", {}).get("rev", 0)
+            j.setdefault("tp_revisions", {})["t1"] = {"rev": rev + 1, "filled": str(prior)}
+        elif order:
+            return False  # an open order disappeared without a verifiable terminal status
+        tp["q1"], j["tp1_done"] = str(prior + qty), False
+        self.save()
+        fresh = self.x("positions", (sym,)).get(sym)
+        if not fresh or fresh.get("amt") != row["amt"] or fresh.get("entry") != row.get("entry"):
+            return False
+        return self._place_tp(sym, j, "t1", px, qty)
+
+    @staticmethod
+    def _v_working_remainder(it, orders):
+        pd = it["pending"]
+        order = next((o for o in orders if o["client_id"] == pd["ocid"]
+                      and str(o.get("id")) == str(pd.get("order_id"))), None)
+        if order is None or order.get("reduce_only") or order.get("type") != "LIMIT":
+            return D(0)
+        original = order.get("qty") or pd.get("orig_qty")
+        done = max(D(pd.get("observed_qty", pd["filled"])), D(order.get("executed_qty") or 0))
+        return max(D(0), D(original) - done) if original is not None else D(0)
+
+    def _sync_v_position(self, sym, j, row, history, orders, *, terminal, from_stream=False):
+        owned, exclusive, accounted = self._v_exposure(sym, j, row, history)
+        if not accounted:
+            # A stale position or incomplete history cannot prove that V's share disappeared.
+            self._remove_unsafe_v_exits(sym, j, row["amt"], D(j["entry_qty"]), orders)
+            return False
+        if j.get("v_mixed"):
+            exclusive = False
+        if not exclusive:
+            self._v_mixed_alert(sym, j, row["amt"], owned)
+            j["qty"] = str(owned)
+            safe = self._sync_v_shared_exits(sym, j, orders, owned, install=True,
+                                             stream_row=row if from_stream else None)
+            self.save()
+            if not owned and terminal and safe and row["amt"] and not j.get("v_close_pending"):
+                self._manual_takeover(sym, "V 보유분 소진 후 외부 포지션", f"거래소 {row['amt']}")
+            return safe
+        pending = self.st["intents"].get(j["cid"])
+        left = self._v_working_remainder(pending, orders) if not terminal and pending else D(0)
+        if not owned:
+            j["qty"] = "0"
+            if not terminal:
+                for o in orders:
+                    if o["client_id"] == self._tp_cid(j, "t1"):
+                        self._cancel_quiet(sym, o)
+                if left:
+                    self._sync_v_stop(sym, j, orders, left, exclusive=False)
+            return terminal
+        j.update(qty=str(owned), pos_entry=str(row["entry"]))
+        first_stop = not j.get("stop_confirmed_ms")
+        stop = self._sync_v_stop(sym, j, orders, owned + left, exclusive)
+        if stop:
+            j.pop("unprotected", None)
+            if first_stop:
+                j["stop_confirmed_ms"] = self.now_ms()
+                self.notify(f"🟢 {sym} V 지정가 체결 {owned} @ {j['entry_px']} · 손절 {j['stop_px']}", kind="entry")
+        else:
+            j.setdefault("unprotected", self.clock())
+        if j.get("closing"):
+            return stop or terminal  # a verified terminal GTX can hand a rejected SL to the protected close path
+        target = self._sync_v_tp(sym, j, orders, owned, row)
+        self.save()
+        return stop and target
+
+    def _reconcile_open_v(self, sym, j, row, orders, mark=None, *, from_stream=False):
+        if j.get("v_close_pending"):
+            self.close(sym, j["close_reason"])
+            return
+        try:
+            history = self._v_journal_history(sym, j)
+            if history is None:
+                raise ExchangeError("V fill history incomplete")
+        except ExchangeError:
+            self._remove_unsafe_v_exits(sym, j, row["amt"], min(D(j["qty"]), D(j["entry_qty"])), orders)
+            raise
+        pending = self._pending_postonly(sym) if from_stream else None
+        self._sync_v_position(sym, j, row, history, orders, terminal=not pending, from_stream=from_stream)
+        if pending:
+            if j.get("v_mixed"):
+                self.st["intents"][pending]["v_mixed"] = True
+                self.save()
+            return
+        if self.in_manual(sym):
+            return
+        if j.get("closing"):
+            self.close(sym, j.get("close_reason", "retry"))
+        elif self.now_ms() >= (j.get("entry_fill_ms") or j["opened_ms"]) + V_HOLD * 60_000:
+            self.close(sym, "bundle_time")
+        elif mark is not None and j["side"] * (mark - D(j["stop_px"])) <= 0:
+            self.breach_check(sym, mark, "V reconcile")
+
+    def _protect_v_fill(self, sym, cid, it, o, *, terminal):
+        j = self.st["pos"].get(sym)
+        if self.in_manual(sym):
+            return terminal
+        if j and j["cid"] != cid:
+            self._hold_order(it, "v_different_journal")
+            return False
+        try:
+            history = self._v_fill_history(sym, o["id"], it.get("v_flat_ms", it["order_ms"]), it["side"],
+                                           o["executed_qty"], it.get("v_flat_trade_id"))
+        except ExchangeError:
+            history = None
+        if history is None:
+            self._hold_order(it, "v_fill_ledger_incomplete")
+            self._protect_v_unindexed(sym, it, o["executed_qty"], terminal)
+            return False
+        it["v_fill_ms"] = history.first_ms
+        j = self._record_postonly_fill(sym, it, dict(o, avg_price=history.average))
+        row = self.x("positions", (sym,)).get(sym)
+        if row is None or self._row_amt({sym: row}, sym) is None:
+            self._hold_order(it, "v_position_unconfirmed")
+            return False
+        protected = self._sync_v_position(sym, j, row, history, self.x("open_orders", sym), terminal=terminal)
+        if row["amt"] and not self.in_manual(sym) and hasattr(self.strategy, "on_v_fill"):
+            self.strategy.on_v_fill(j, self)
+            self.st["strategy"] = self.strategy.state
+            self.save()
+        return protected
+
+    def _protect_v_unindexed(self, sym, it, executed, terminal):
+        """An authenticated cumulative GTX fill can precede userTrades. Account for earlier exits by ID."""
+        record = self.st["pos"].get(sym) or it
+        amt = self._row_amt(self.x("positions", (sym,)), sym)
+        if amt is None:
+            return
+        orders = self.x("open_orders", sym)
+        cid = it["cid"]
+        same_side = amt * it["side"]
+        mixed = same_side > executed or same_side < 0 or record.get("v_mixed") or it.get("v_external_trade")
+        if mixed:
+            self._v_mixed_alert(sym, record, amt, executed)
+            it["v_mixed"] = True
+        if record.get("v_close_pending"):
+            self._remove_unsafe_v_exits(sym, record, amt, executed, orders)
+            return
+        remaining = executed
+        stop_ids = [cid+"p", *(f"{cid}s{n}" for n in range(int(record.get("stop_seq", 0))))]
+        active = {o["client_id"] for o in orders if o.get("type") == "STOP_MARKET" and o.get("status") in (None, "NEW")}
+        for client in stop_ids:
+            if client in active:
+                continue
+            status = self.x("algo_order", sym, client)
+            if (not status or status.get("status") not in ("CANCELED", "EXPIRED", "FINISHED", "REJECTED")
+                    or status.get("executed_qty") is None or (status["status"] == "FINISHED" and not status["executed_qty"])):
+                self._remove_unsafe_v_exits(sym, record, amt, executed, orders)
+                return
+            remaining -= status["executed_qty"]
+        if record.get("tp"):
+            status = self.x("get_order", sym, self._tp_cid(record, "t1"))
+            if not status or status.get("executed_qty") is None:
+                self._remove_unsafe_v_exits(sym, record, amt, executed, orders)
+                return
+            remaining -= D(record.get("tp_revisions", {}).get("t1", {}).get("filled", 0)) + status["executed_qty"]
+        owned = max(D(0), min(remaining, same_side))
+        if mixed:
+            self._sync_v_shared_exits(sym, record, orders, owned, install=True)
+        elif same_side == remaining:
+            left = self._v_working_remainder(it, orders) if not terminal else D(0)
+            if owned + left:
+                self._sync_v_stop(sym, record, orders, owned + left, exclusive=True)
+
+    def _protect_v_during_query_outage(self, cid, it):
+        """A failed single-order GET does not invalidate a verified GTX in openOrders."""
+        sym = it["sym"]
+        orders = self.x("open_orders", sym)
+        active = next((o for o in orders if o["client_id"] == it["pending"]["ocid"]), None)
+        if active:
+            qty = active.get("executed_qty")
+            o = dict(active, orig_qty=active.get("qty"), status="PARTIALLY_FILLED" if qty else "NEW")
+            if qty is None or not self._v_order_matches(it, o):
+                self._hold_order(it, "stop_lost_entry_unconfirmed")
+                return
+            if qty:
+                self._protect_v_fill(sym, cid, it, o, terminal=False)
+            else:
+                amt = self._row_amt(self.x("positions", (sym,)), sym)
+                if it.get("v_mixed") or it.get("v_external_trade"):
+                    self._remove_unsafe_v_exits(sym, it, amt, D(0), orders)
+                elif amt == 0:
+                    self._sync_v_stop(sym, it, orders, o["orig_qty"], exclusive=False)
+        else:
+            j = self.st["pos"].get(sym)
+            if j and j["cid"] == cid:
+                row = self.x("positions", (sym,)).get(sym)
+                history = self._v_journal_history(sym, j)
+                if row and row.get("amt") is not None and history is not None:
+                    self._sync_v_position(sym, j, row, history, orders, terminal=False)
+
+    def _poll_one(self, cid, it, order=None):
         sym, pd_ = it["sym"], it["pending"]
-        o = self.x("get_order", sym, pd_["ocid"])
+        if it.get("v_quote"):
+            self._v_poll_at[sym] = self.clock()
+        if it.get("v_cleanup"):
+            self._postonly_abandon(sym, cid, it, it["v_cleanup"], "retry pre-arm cleanup")
+            return
+        if it.get("v_quote"):
+            try:
+                o = order if order is not None else self.x("get_order", sym, pd_["ocid"])
+                if o is None:
+                    if it.get("withdraw") and (pd_.get("order_id") or it["withdraw"] in ("shutdown", "stop_gone")):
+                        final = self._send_v_cancel(cid, it)
+                        if self._v_order_matches(it, final) and final["status"] in TERMINAL_ORDER:
+                            self._poll_v_order(sym, cid, it, final)
+                            return
+                    self._absent_v_order(cid, it)
+                    return
+            except ExchangeError:
+                if pd_.pop("absent", None):
+                    self.save()
+                if it.get("withdraw") and not self.ban_left():
+                    final = self._send_v_cancel(cid, it)
+                    if self._v_order_matches(it, final) and final["status"] in TERMINAL_ORDER:
+                        self._poll_v_order(sym, cid, it, final)
+                        return
+                    if it.get("v_stop_gone") or it.get("v_mixed") or it.get("v_external_trade"):
+                        self._protect_v_during_query_outage(cid, it)
+                raise
+            if pd_.pop("absent", None):
+                self.save()
+            self._poll_v_order(sym, cid, it, o)
+            return
+        o = order if order is not None else self.x("get_order", sym, pd_["ocid"])
         if o is None:
             if it.get("bundle_cid"):
                 self._hold_order(it, "postonly_order_not_found")
@@ -2186,11 +3299,11 @@ class V6Engine:
             self.close(sym, j.get("close_reason") or "retry")
         log.info("%s post-only entry done %s (%s)", sym, o["executed_qty"], handover or o["status"])
 
-    def _postonly_fills(self, sym, cid, it, o):
+    def _record_postonly_fill(self, sym, it, o):
         pd_ = it["pending"]
         ex = o["executed_qty"]
         j = self.st["pos"].get(sym)
-        if ex > D(pd_["filled"]):
+        if ex > D(pd_["filled"]) or (it.get("v_quote") and j is None and ex > 0):
             if j is None:                                   # first fill: journal (stop = model stop) BEFORE anything else
                 j = self._journal_entry(sym, it, o)
                 j["entry_mode"] = "postonly"
@@ -2200,6 +3313,13 @@ class V6Engine:
                 j["risk_usdt"] = str(abs(D(j["entry_px"]) - D(j["stop_px"])) * ex)
             pd_["filled"] = str(ex)
             self.save()
+        return j
+
+    def _postonly_fills(self, sym, cid, it, o):
+        j = self._record_postonly_fill(sym, it, o)
+        self._protect_postonly_stop(sym, cid, it, j)
+
+    def _protect_postonly_stop(self, sym, cid, it, j):
         if j is None or it.get("protected"):
             return
         # first-fill protection (retried every poll until confirmed, also after a restart): closePosition stop at the
@@ -2420,6 +3540,9 @@ class V6Engine:
         pc = self._pending_postonly(sym)
         if pc is not None:                                  # a resting post-only entry must not add after the close:
             it = self.st["intents"][pc]                     # it is cancelled FIRST; not confirmed → no close yet (the
+            if it.get("v_quote"):
+                self._withdraw_v(pc, it, "closing")
+                return sym not in self.st["pos"]
             try:                                            # exchange stop stays), poll_postonly retries and closes
                 o, done = self._cancel_entry(sym, it)
             except ExchangeError as e:
@@ -2435,6 +3558,12 @@ class V6Engine:
             self._queued[sym] = "close"
             log.error("%s close (%s) queued: IP ban %.0fs left", sym, reason, self.ban_left())
             return False
+        if j.get("v_quote"):
+            try:
+                return self._close_v(sym, j)
+            except ExchangeError as e:
+                self.alert(f"{sym} V 청산 확인 재시도", str(e))
+                return False
         for attempt in range(self.cfg.exit_attempts):
             try:
                 p0 = self.x("positions", self.cfg.symbols)
@@ -2475,9 +3604,121 @@ class V6Engine:
             self.alert(f"청산 미완료 — 계속 재시도 ({sym})", f"사유 {reason} · 거래소 손절 유지 · {n}회째")
         return False
 
+    def _v_close_resolved(self, sym, j, history):
+        """A pending market order may be retried only after three successful negative reads of its CID."""
+        cid = j.get("v_close_pending")
+        if not cid:
+            return True
+        try:
+            order = self.x("get_order", sym, cid)
+        except ExchangeError as e:
+            j["v_close_absent"] = 0
+            self.save()
+            log.warning("%s V close %s lookup pending: %s", sym, cid, e)
+            return False
+        if order is None:
+            j["v_close_absent"] = min(3, j.get("v_close_absent", 0) + 1)
+            self.save()
+            return j["v_close_absent"] >= 3 and not j.get("v_close_ack")
+        j["v_close_absent"] = 0
+        if (order.get("client_id") != cid or order.get("id") in (None, "", "None")
+                or order.get("symbol") != sym or order.get("side") != self._cs(j)
+                or order.get("reduce_only") is not True or order.get("type", "MARKET") != "MARKET"):
+            self.save()
+            return False
+        j["v_close_ack"] = True
+        self.save()
+        if order.get("status") not in TERMINAL_ORDER:
+            return False
+        fills = [r for r in history.rows if str(r["order_id"]) == str(order["id"])]
+        executed = sum((r["qty"] for r in fills), D(0))
+        if (any(r["side"] != self._cs(j) or not self._fill_id(r) for r in fills)
+                or order.get("executed_qty") not in (None, executed)
+                or (not executed and order.get("executed_qty") is None)
+                or (order["status"] == "FILLED" and (not executed or order.get("orig_qty") not in (None, executed)))):
+            return False
+        j.pop("v_close_pending")
+        j.pop("v_close_ack", None)
+        self.save()
+        return True
+
+    def _close_v(self, sym, j):
+        """Persist each close CID, keep exchange protection, and attribute executions before any resend."""
+        for submit in (True, False):
+            row = self.x("positions", (sym,)).get(sym)
+            if not row or row.get("amt") is None:
+                return False
+            history = self._v_journal_history(sym, j)
+            if history is None:
+                return False
+            owned, exclusive, accounted = self._v_exposure(sym, j, row, history)
+            orders = self.x("open_orders", sym)
+            if not accounted:
+                cap = D(0) if j.get("v_mixed") and j.get("v_close_pending") else D(j["qty"])
+                self._remove_unsafe_v_exits(sym, j, row["amt"], cap, orders)
+                return False
+            resolved = self._v_close_resolved(sym, j, history)
+            if not owned:
+                if not self._sync_v_shared_exits(sym, j, orders, D(0), install=True) or not resolved:
+                    return False
+                j.pop("v_close_pending", None)
+                self.save()
+                if row["amt"] == 0:
+                    self._after_flat(sym, j["close_reason"])
+                else:
+                    self._manual_takeover(sym, "V 보유분 소진 후 외부 포지션", f"거래소 {row['amt']}")
+                return sym not in self.st["pos"]
+            if not exclusive or j.get("v_mixed"):
+                # A live SL and MARKET can both sell the manual remainder. An already in-flight
+                # legacy close reserves its possible fill until its terminal state or proven absence.
+                self._v_mixed_alert(sym, j, row["amt"], owned)
+                reserved = D(0) if resolved else D(j.get("v_close_qty", j["entry_qty"]))
+                self._sync_v_shared_exits(sym, j, orders, max(D(0), owned - reserved), install=True)
+                if not j.get("v_close_deferred"):
+                    j["v_close_deferred"] = True
+                    self.save()
+                    self.alert(f"{sym} 혼합 보유 시장가 청산 보류", f"V 수량 {owned} · 보호 주문 대조 · 수동 확인 필요")
+                return False
+
+            targets = [o for o in orders if o["client_id"] in self._bundle_order_ids(sym)
+                       and o["type"] == "LIMIT" and o["reduce_only"]]
+            if not self._cancel_v_orders(sym, targets):
+                return False
+            self._sync_v_stop(sym, j, orders, owned, exclusive=True)
+            if not submit or not resolved:
+                return False
+            # A TP or SL may already have filled during the requests above.
+            fresh = self.x("positions", (sym,)).get(sym)
+            latest = self._v_journal_history(sym, j)
+            if (not fresh or fresh.get("amt") is None or latest is None
+                    or self._v_exposure(sym, j, fresh, latest) != (owned, True, True)):
+                return False
+            cid = j.get("v_close_pending")
+            if not cid:
+                seq = int(j.get("exit_seq", 0))
+                cid = f"{j['cid']}x{seq}"
+                j.update(exit_seq=seq + 1, v_close_pending=cid)
+            j.update(v_close_absent=0, v_close_qty=str(owned))
+            self.save()
+            try:
+                order = self.x("market", sym, self._cs(j), owned, cid, reduce_only=True)
+            except OrderRejected as e:
+                if e.code not in (*self.UNKNOWN_OUTCOME_CODES, -4116):
+                    j.pop("v_close_pending", None)
+                    self.save()
+                raise
+            if (order and order.get("client_id") == cid and order.get("id") not in (None, "", "None")
+                    and order.get("symbol") == sym and order.get("side") == self._cs(j)
+                    and order.get("reduce_only") is True):
+                j["v_close_ack"] = True
+                self.save()
+        return False
+
     def _close_allowed(self, sym, j, amt, entry=None) -> bool:
         """C: a market close only for a position on the journal's side and no bigger than the journal qty. Other side
         → manual mode; bigger → only after reconcile judged it (foreign fill → manual mode, else qty updated)."""
+        if j.get("v_quote") and not self._verify_v_position(sym, j, {"amt": amt, "entry": entry}):
+            return False
         side = 1 if int(j.get("side", 1)) > 0 else -1
         moved = (entry is not None and D(entry) > 0 and j.get("pos_entry") is not None
                  and D(j["pos_entry"]) != D(entry))          # closed and reopened by hand between two reads
@@ -2577,6 +3818,12 @@ class V6Engine:
         ts = [int(f.get("time") or 0) for f in rows if eid and str(f.get("order_id")) == eid]
         return min(ts) if ts else int(j.get("entry_fill_ms") or j.get("opened_ms") or 0)
 
+    def _journal_trades(self, sym, j):
+        start = int(j.get("opened_ms") or self.now_ms()) - 60_000
+        if j.get("v_quote"):
+            return self.x("user_trades", sym, start, complete=True)
+        return self.x("user_trades", sym, start)
+
     def _foreign_rows(self, sym, j, *, closing: bool, with_own: bool = False):
         """Fills on `sym` since this trade's entry that no order of this trade made. closing=False: opening-side
         fills only (the bot's only opening order is the entry, so no own-id lookup). closing=True: every fill that is
@@ -2587,7 +3834,7 @@ class V6Engine:
         if not eid:
             return none
         try:
-            rows = self._dedupe_trade_ids(self.x("user_trades", sym, int(j.get("opened_ms") or self.now_ms()) - 60_000))
+            rows = self._dedupe_trade_ids(self._journal_trades(sym, j))
         except ExchangeError as e:
             log.error("%s foreign-fill check: user_trades failed: %s", sym, e)
             return none
@@ -2712,7 +3959,7 @@ class V6Engine:
         n, failed = 0, []
         for o in orders:
             c = str(o.get("client_id") or "")
-            if c.startswith(self.cfg.cid_prefix) and (o.get("close_position") or o.get("reduce_only")) and c not in pending:
+            if self._is_own_reducing(o) and c not in pending:
                 try:
                     self.x("cancel", sym, o)
                     n += 1
@@ -2730,7 +3977,7 @@ class V6Engine:
         j = m["journal"]
         opened = int(j.get("opened_ms") or self.now_ms())
         try:
-            rows = self._dedupe_trade_ids(self.x("user_trades", sym, opened - 60_000))
+            rows = self._dedupe_trade_ids(self._journal_trades(sym, j))
             fund = self.x("income", sym, "FUNDING_FEE", opened)
         except ExchangeError as e:
             self._backoff(m, "book_n", "book_next_ms")
@@ -3151,6 +4398,17 @@ class V6Engine:
         cids += [f"{cid}s{i}" for i in range(int(j.get("stop_seq") or 0))]
         cids += [f"{cid}x{i}" for i in range(int(j.get("exit_seq") or 0))]
         for c in cids:
+            if _v_exit(j) and c.startswith(f"{cid}t"):
+                try:
+                    order = self.x("get_order", sym, c)
+                    if order:
+                        ids.add(str(order["id"]))
+                    elif problems is not None and j.get("tp1_done") and c == self._tp_cid(j, "t1"):
+                        problems.append(f"limit {c}: filled per journal, order not found")
+                except ExchangeError as e:
+                    if problems is not None:
+                        problems.append(f"limit {c}: {str(e)[:60]}")
+                continue
             try:
                 st = self.x("algo_order", sym, c)
             except ExchangeError as e:
@@ -3335,7 +4593,7 @@ class V6Engine:
             for i in range(retries):
                 if i:
                     self.sleep(self.cfg.query_delay_s)
-                raw_rows = self.x("user_trades", sym, opened - 60_000)
+                raw_rows = self._journal_trades(sym, j)
                 # Before dedupe or the REST/stream merge: an own-order row with no trade id is not bookable,
                 # even when another row of that same order already has an id (the merge would drop the id-less one).
                 raw_own = [f for f in raw_rows if str(f.get("order_id")) in own]
@@ -3453,7 +4711,7 @@ class V6Engine:
             rec["source"] = "exchange+manual"
         rec["outcome"] = REASON_KO.get(reason.split(" ")[0], reason)   # TA: TP1 then the BE stop = "1차 익절 후 본절"
         t_x = max((f["time"] for f in exit_fills), default=self.now_ms())
-        if self.line is not None and j.get("bundle_cid") and hasattr(self.strategy, "holds_entry"):
+        if (self.line is not None or _v_exit(j)) and j.get("bundle_cid") and hasattr(self.strategy, "holds_entry"):
             model_hook = model_hook and self.strategy.holds_entry(sym, j["bundle_cid"], self)
         if model_hook and reason.split(" ")[0] not in MODEL_EXITS:   # exchange stop / safety close, not a model exit
             if self.strategy.on_live_closed(sym, j.get("model_entry_open"), reason, t_x, self):
@@ -3484,10 +4742,53 @@ class V6Engine:
         self.check_halts(daily=False)   # daily-loss check runs at the end of reconcile
 
     # ───────────────────────── reconcile (exchange → local) ─────────────────────────
-    def reconcile(self):
+    def _v_daily_guard_active(self):
+        return self.cfg.daily_loss_halt and (
+            self.v_enabled or any(it.get("v_quote") for it in self.st["intents"].values())
+            or any(j.get("v_quote") for j in self.st["pos"].values()))
+
+    def _check_v_account(self, acct, *, event_ms=None):
+        if acct is not None:
+            self._v_account_ms = self.now_ms() if event_ms is None else event_ms
+            self.meta.update(wallet=str(acct["wallet"]), equity=str(acct.get("equity", acct["wallet"])))
+            if "position_upnl" in acct:
+                self._v_upnl = dict(acct["position_upnl"])
+        if self._v_account_ms < self._day_start_ms(self.now_ms()):
+            return  # a pre-midnight cached wallet cannot establish today's baseline
+        self.check_daily_halt()
+
+    def _v_account_event(self, ev):
+        """ACCOUNT_UPDATE contains only changed balances and positions."""
+        data = ev.raw.get("a") or {}
+        event_ms = int(ev.raw.get("T") or ev.t)
+        if event_ms < self._v_account_ms or "wallet" not in self.meta:
+            return
+        asset = next((b for b in data.get("B", []) if b.get("a") == "USDT"), {})
+        try:
+            wallet = D(asset.get("wb", self.meta["wallet"]))
+            changes = {p["s"]: D(p["up"]) for p in data.get("P", [])
+                       if p.get("s", "").endswith("USDT") and p.get("ps", "BOTH") == "BOTH"}
+            if not wallet.is_finite() or not all(p.is_finite() for p in changes.values()):
+                return
+        except (KeyError, ArithmeticError, TypeError, ValueError):
+            return
+        if not asset and not changes:
+            return
+        upnl = D(self.meta["equity"]) - D(self.meta["wallet"])
+        upnl += sum((v - self._v_upnl.get(s, D(0)) for s, v in changes.items()), D(0))
+        self._v_upnl.update(changes)
+        self._check_v_account(dict(wallet=wallet, equity=wallet + upnl), event_ms=event_ms)
+        self.save()
+
+    def reconcile(self, account=None):
+        early_daily = self._v_daily_guard_active()
+        if early_daily:
+            if account is None:
+                account = self.x("account")
+            self._check_v_account(account)
         if self.st["intents"]:
             self.resolve_intents()                              # unknown entry outcomes first (by client id)
-        acct = self.x("account")
+        acct = account if account is not None else self.x("account")
         watch_symbols = tuple(dict.fromkeys((*self.cfg.symbols, *self.meta.get("cleanup_due", {}),
                                             *self.meta.get("manual", {}), *self.st["unknown"])))
         try:
@@ -3519,8 +4820,11 @@ class V6Engine:
             if amt is None:
                 continue                                 # unknown: keep the journal in risk, do not cancel SL/TP
             j = self.st["pos"].get(sym)
-            if self._pending_postonly(sym):                     # post-only entry still working: poll_postonly owns it
-                continue                                        # (pre-arm / closePosition stop protect every fill)
+            pending = self._pending_postonly(sym)
+            if pending:
+                if self.st["intents"][pending].get("v_quote") and (amt or j):
+                    self.poll_postonly(only=pending)
+                continue
             try:
                 orders = self.x("open_orders", sym)
             except RateLimited:
@@ -3541,10 +4845,13 @@ class V6Engine:
             if j and amt != 0 and not self.in_manual(sym):
                 stop = self.find_stop(amt, orders)
                 identifiers = {self._tp_cid(j, leg): leg for leg in ("t1", "t2")}
-                legs = {identifiers[o["client_id"]]: {"qty": str(o.get("qty") or 0), "px": str(o["stop_price"]),
+                tp_type = "LIMIT" if _v_exit(j) else "TAKE_PROFIT_MARKET"
+                legs = {identifiers[o["client_id"]]: {"qty": str(D(o.get("qty") or 0) - D(o.get("executed_qty") or 0))
+                                                       if _v_exit(j) else str(o.get("qty") or 0),
+                                                       "px": str(o["price"] if _v_exit(j) else o["stop_price"]),
                                                        "client_id": o["client_id"]}
                         for o in orders if o["client_id"] in identifiers
-                        and self._is_own_reducing(o) and o["type"] == "TAKE_PROFIT_MARKET" and o["side"] == self._cs(j)}
+                        and self._is_own_reducing(o) and o["type"] == tp_type and o["side"] == self._cs(j)}
                 snap = {"cid": j["cid"], "time": self.now_ms(), "qty": str(abs(amt)),
                         "stop": str(stop["stop_price"]) if stop else None, "legs": legs}
                 self.protection_snapshot[sym] = snap
@@ -3564,6 +4871,12 @@ class V6Engine:
                 else:
                     self.meta["cleanup_due"].pop(sym)
                     self.save()
+                continue
+            if j and j.get("v_quote") and (amt or j.get("v_close_pending")):
+                try:
+                    self._reconcile_open_v(sym, j, pos[sym], orders, marks.get(sym))
+                except ExchangeError as e:
+                    incomplete.append(f"{sym} V protection: {e}")
                 continue
             if j and amt != 0:                                  # C: other side / bigger / back after flat → not ours
                 g = self._foreign_guard(sym, j, amt, (pos.get(sym) or {}).get("entry"))
@@ -3682,7 +4995,10 @@ class V6Engine:
             if j.get("closing"):
                 self.close(sym, j.get("close_reason", "retry"))
                 continue
-            if (self.cfg.max_hold_s and not j.get("closing")
+            if _v_exit(j) and self.now_ms() >= (j.get("entry_fill_ms") or j["model_entry_open"]) + V_HOLD * 60_000:
+                self.close(sym, "bundle_time")
+                continue
+            if (self.cfg.max_hold_s and not _v_exit(j) and not j.get("closing")
                     and self.now_ms() - int(j.get("opened_ms", self.now_ms())) >= self.cfg.max_hold_s * 1000):
                 self.close(sym, "time_exit")                    # 24 h time exit (reduceOnly market)
                 continue
@@ -3725,7 +5041,7 @@ class V6Engine:
                 self._manage_tps(sym, j, amt, orders, mk)
             elif prot and self.cfg.take_profit and "tp" not in j and j.get("path") == "bundle" and not j.get("closing"):
                 self._adopt_tps(sym, j)                         # opened before TP was on (user 2026-11-23) → TP now
-            if prot and self.cfg.trail_atr_k and sym in self.st["pos"] and not self.st["pos"][sym].get("closing"):
+            if prot and self.cfg.trail_atr_k and not _v_exit(j) and sym in self.st["pos"] and not self.st["pos"][sym].get("closing"):
                 self._trail(sym, self.st["pos"][sym], amt, mk)
         if incomplete:
             self._consistent = 0
@@ -3746,7 +5062,7 @@ class V6Engine:
                         self.unblock(r)
         self.save()
         self.check_ledger()
-        self.check_halts()
+        self.check_halts(daily=not early_daily)
 
     def _unknown_position(self, sym, p, orders, mark):
         """TA R4: exchange position that is NOT in the state file (opened by hand, or the state file was lost).
@@ -3762,6 +5078,24 @@ class V6Engine:
             u = {"side": side, "detected_ms": self.now_ms(), "stop_seq": 0}
             self.st["unknown"][sym] = u
         u.update(amt=str(amt), qty=str(abs(amt)), entry_px=str(p["entry"]))
+        if self.v_enabled:
+            # A shared one-way position without a bot journal belongs to its operator.
+            if not u.get("observe_only") or first:
+                self.alert(f"{sym} 외부 포지션 발견 — V 진입 차단", f"거래소 수량 {amt}")
+            u["observe_only"] = True
+            u.pop("closing", None)
+            prefix = f"{self.cfg.cid_prefix}{sym.removesuffix('USDT')}u{u['detected_ms'] // 1000}s"
+            prior = {f"{prefix}{n}{suffix}" for n in range(int(u.get("stop_seq", 0))) for suffix in ("", "b")}
+            for o in orders:
+                if o["client_id"] in prior and self._is_own_reducing(o):
+                    self._cancel_quiet(sym, o)
+            existing = self.find_stop(amt, [o for o in orders if o["client_id"] not in prior])
+            u.update(stop_px=str(existing["stop_price"]) if existing else None,
+                     stop_cid=existing["client_id"] if existing else None)
+            self._unknown_risk(u, mark if mark is not None else p["entry"])
+            self.save()
+            return
+        u.pop("observe_only", None)  # migrate unknown positions from earlier V journals
         if u.get("closing"):                                # last-resort close already decided → retry until flat
             self._unknown_last_resort(sym, u, amt)
             return
@@ -3906,6 +5240,9 @@ class V6Engine:
             ledger += r["amount"]
             if r["type"] == "TRANSFER":
                 tr += r["amount"]
+                if self._v_daily_guard_active() and "dl_base_ms" in self.meta and r["time"] <= self.meta["dl_base_ms"]:
+                    # The baseline snapshot already includes this transfer. Its income row arrived later.
+                    self.meta["dl_tr"] = str(D(self.meta.get("dl_tr", "0")) + r["amount"])
             if r["time"] > cursor:
                 cursor, seen = r["time"], set()
             seen.add(k)
@@ -3983,8 +5320,14 @@ class V6Engine:
                 except ExchangeError as e:
                     log.warning("daily halt: income read failed, baseline = equity now: %s", e)
             self.meta.update(dl_day=day, dl_base=str(base), dl_tr=self.meta.get("net_transfers", "0"))
+            if self._v_daily_guard_active():
+                self.meta["dl_base_ms"] = self._v_account_ms or now
             self.save()
             return
+        if self._v_daily_guard_active() and "dl_base_ms" not in self.meta:
+            # A legacy journal guarantees that its baseline includes transfers before this day started.
+            self.meta["dl_base_ms"] = d0
+            self.save()
         if self.meta.get("halted") or self.meta.get("daily_halt"):
             return
         adj, line = self._daily_equity()
@@ -4019,6 +5362,8 @@ class V6Engine:
         if self.line is not None:
             self.line.suspend("daily_halt")
             self.poll_postonly()
+        else:
+            self.withdraw_v_orders("daily_halt")
         self._emit("daily", lambda: {"event": "halt", "halt_reason": "daily_loss", "detail": reason, "trigger_time": now,
                                      "trigger_time_kst": kst(now), "resume_time_kst": kst(until), "day_start_equity": str(base),
                                      "equity_at_trigger": str(adj), "line": str(line),
@@ -4143,6 +5488,16 @@ class V6Engine:
             if not self.started:
                 return
         backoff = self.rate_backoff()
+        account = None
+        if self._v_daily_guard_active():
+            try:
+                if not backoff:
+                    account = self.x("account")
+                self._check_v_account(account)
+            except ExchangeError as e:
+                log.warning("V daily equity unavailable: %s", e)
+                self._check_v_account(None)
+                backoff = self.rate_backoff()
         if self._queued and not self.ban_left():
             self.flush_queued()                             # 418 over → queued stop / close go out first
         if backoff:                                         # 429/418: honour Retry-After — no polling (it extends a
@@ -4151,13 +5506,30 @@ class V6Engine:
         elif RATE_LIMIT in self.blocks:
             self.unblock(RATE_LIMIT)
             self._dirty = True
+        if not self.ban_left():
+            for sym, j in list(self.st["pos"].items()):
+                if not (j.get("v_exit_retry") or j.get("v_stop_retry")) or self._pending_postonly(sym):
+                    continue
+                try:
+                    row = self.x("positions", (sym,)).get(sym)
+                    if row and row.get("amt") is not None:
+                        self._reconcile_open_v(sym, j, row, self.x("open_orders", sym))
+                except ExchangeError as e:
+                    self.alert(f"{sym} V 보호 주문 대조 재시도", str(e))
         if not backoff and any(it.get("pending") for it in self.st["intents"].values()):
-            self.poll_postonly()                            # post-only entries: fills → stop, timeout → cancel
+            self.poll_postonly(scheduled=True)
+        elif backoff and not self.ban_left():
+            for cid, it in list(self.st["intents"].items()):
+                if it.get("v_quote") and it.get("pending") and it.get("withdraw"):
+                    self.poll_postonly(only=cid, scheduled=True)  # outstanding protective cancels only
         if not backoff and (force_reconcile or self._dirty or self.clock() - self._last_reconcile >= self.cfg.reconcile_s):
             self._dirty = False
             self._last_reconcile = self.clock()
             try:
-                self.reconcile()
+                if account is None:
+                    self.reconcile()
+                else:
+                    self.reconcile(account=account)
                 self._last_ok_reconcile = self.clock()
             except ExchangeError as e:
                 log.error("reconcile failed: %s", e)

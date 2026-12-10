@@ -28,8 +28,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+import httpx
+
 from .base import DataNotReady, Strategy
 from . import bundle_v5_signals as SG
+from . import bundle_v5_avwap as V
 from .bundle_v5_core import (B_EXIT_TERMS, FIXED_RISK_MULT, GN, H_EXIT_V2, M_EXIT_TERMS, R_EXIT_TERMS, Book, Cand,
                              fixed_fraction_weights)
 
@@ -66,6 +69,9 @@ class BundleConfig:
     b_risk_pct: float = 0.0            # B (72 h-low breakdown short, BTC/ETH): % of the wallet risked per trade; 0 = off
     b_notional_cap: float | None = None   # B notional per symbol ≤ cap × wallet (breakdown_design used 1)
     b_exit_policy: str | None = None   # one far whole-qty TP (+15R) on B shorts: the trail / 72 h limit are the exits
+    v_risk_pct: float = 0.0
+    v_exit_policy: str | None = None
+    v_dedicated_account: bool = False  # operator confirms manual/external orders use another account
 
     def __post_init__(self):
         if self.h_exit_policy not in (None, H_EXIT_V2):
@@ -101,6 +107,14 @@ class BundleConfig:
                                  "the default +1R half take-profit)")
             if self.b_notional_cap is None:
                 raise ValueError("B > 0 needs LIVE_V6_BUNDLE_B_NOTIONAL_CAP (notional per symbol, × wallet)")
+        if (not isinstance(self.v_risk_pct, (int, float)) or isinstance(self.v_risk_pct, bool)
+                or not math.isfinite(self.v_risk_pct) or self.v_risk_pct < 0):
+            raise ValueError("V in LIVE_V6_BUNDLE_RISK_PCT must be a finite number >= 0")
+        if self.v_exit_policy not in (None, V.EXIT_POLICY):
+            raise ValueError(f"unknown LIVE_V6_BUNDLE_V_EXIT_POLICY: {self.v_exit_policy!r}")
+        if self.v_risk_pct:
+            if self.risk_pct is None or self.margin != "pooled" or self.v_exit_policy != V.EXIT_POLICY:
+                raise ValueError("V > 0 needs fixed RISK_PCT, MARGIN=pooled and V_EXIT_POLICY=v_exit_v1")
 
 
 def sizing_from_env(env=None) -> dict:
@@ -119,6 +133,8 @@ def sizing_from_env(env=None) -> dict:
                                                    LIVE_V6_ENTRY_MODE
       LIVE_V6_BUNDLE_B_EXIT_POLICY=b_exit_v1       exit recipe of B shorts (one far whole-qty TP; needs B > 0)
       LIVE_V6_BUNDLE_B_NOTIONAL_CAP=1              B notional per symbol at most this multiple of the wallet
+      LIVE_V6_BUNDLE_RISK_PCT="...,V:0.5"          V maker entries at AVWAP, default 0; requires pooled margin,
+                                                   global market mode and LIVE_V6_BUNDLE_V_EXIT_POLICY=v_exit_v1
 
     Anything malformed refuses to start - a variable that is set but empty included: a sizing the operator did not
     write down must never be picked silently.
@@ -137,6 +153,8 @@ def sizing_from_env(env=None) -> dict:
         out["m_exit_policy"] = env["LIVE_V6_BUNDLE_M_EXIT_POLICY"]
     if "LIVE_V6_BUNDLE_B_EXIT_POLICY" in env:
         out["b_exit_policy"] = env["LIVE_V6_BUNDLE_B_EXIT_POLICY"]
+    if "LIVE_V6_BUNDLE_V_EXIT_POLICY" in env:
+        out["v_exit_policy"] = env["LIVE_V6_BUNDLE_V_EXIT_POLICY"]
     for name, key in (("LIVE_V6_BUNDLE_R_LONG_ONLY", "r_long_only"), ("LIVE_V6_BUNDLE_M_SHORT_ONLY", "m_short_only")):
         if name in env:
             v = env[name].strip()
@@ -167,7 +185,7 @@ def sizing_from_env(env=None) -> dict:
         k = k.strip().upper()
         if not sep or k not in GN or k in got:
             raise ValueError(f"LIVE_V6_BUNDLE_RISK_PCT: bad or repeated component in {part!r} (need M, D, R, H once each; "
-                             "B optional)")
+                             "B and V optional)")
         try:
             x = float(v)
         except ValueError:
@@ -180,6 +198,12 @@ def sizing_from_env(env=None) -> dict:
     out["risk_pct"] = tuple(got[k] for k in CORE)
     if "B" in got:
         out["b_risk_pct"] = got["B"]
+    if "V" in got:
+        out["v_risk_pct"] = got["V"]
+        if got["V"] > 0 and "LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT" in env:
+            out["v_dedicated_account"] = env["LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT"].strip() == "1"
+        if got["V"] > 0 and env.get("LIVE_V6_ENTRY_MODE", "market") != "market":
+            raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
     return out
 
 
@@ -221,6 +245,7 @@ class BundleDriver:
                              m_short_only=self.cfg.m_short_only, m_exit_policy=self.cfg.m_exit_policy,
                              b_risk_pct=self.cfg.b_risk_pct, b_notional_cap=self.cfg.b_notional_cap,
                              b_exit_policy=self.cfg.b_exit_policy,
+                             v_risk_pct=self.cfg.v_risk_pct,
                              exchange_exits=isinstance(port, EnginePort),
                              risk_mult=FIXED_RISK_MULT if self.cfg.risk_pct is not None else None)
         self._regime_fn = regime                       # replay may inject; default: V5 from BTC daily closes
@@ -235,6 +260,7 @@ class BundleDriver:
         for t, kind, eid in self.macro:
             self._macro_at.setdefault(t + 15, []).append((t, kind, eid))
         st = state or {}
+        self.v = V.Sleeve(market, st.get("v")) if self.cfg.v_risk_pct else None
         self.book = Book(fee=self.cfg.fee_mult, capital=self.cfg.capital, weights=self._weights, regime=self.regime,
                          state=st.get("book"), end=self.cfg.end, **self._book_kw)
         self.retest = {s: SG.RetestState(d) for s, d in (st.get("retest") or {}).items()}
@@ -265,6 +291,8 @@ class BundleDriver:
         if self.cfg.b_risk_pct > 0:                    # off: the line stays what it was (a changed line is reported)
             self.sizing += (f" · B 저점이탈 숏 {self.cfg.b_risk_pct:g}% 명목≤{self.cfg.b_notional_cap:g}배(종목별)"
                             f" 청산 {self.cfg.b_exit_policy}")
+        if self.v is not None:
+            self.sizing += f" · V 평균 단가선 {self.cfg.v_risk_pct:g}% 청산 {self.cfg.v_exit_policy}"
         self.sizing_was = st.get("sizing")             # None: a state from before this field
         if self.cfg.b_risk_pct > 0 and self.cfg.b_notional_cap > 1:
             # the adopted design is 1 × wallet per symbol; a larger cap is allowed (the research grid went to 5) but said
@@ -278,13 +306,16 @@ class BundleDriver:
     # ── persistence ──
     def state_dict(self) -> dict:
         return {"book": self.book.state(), "retest": {s: r.to_dict() for s, r in self.retest.items()},
-                "next_i": self.next_i, "d": self.d, "sizing": self.sizing}
+                "next_i": self.next_i, "d": self.d, "sizing": self.sizing,
+                **({"v": self.v.states} if self.v is not None else {})}
 
     def _restore(self, snap):
         self.book = Book(fee=self.cfg.fee_mult, capital=self.cfg.capital, weights=self._weights, regime=self.regime,
                          state=snap["book"], end=self.cfg.end, **self._book_kw)
         self.retest = {s: SG.RetestState(d) for s, d in snap["retest"].items()}
         self.next_i, self.d = snap["next_i"], snap["d"]
+        if self.v is not None:
+            self.v.states = snap["v"]
 
     # ── V5 regime: score of the last completed UTC day, applied from the next 00:00 UTC ──
     def regime(self, i):
@@ -307,13 +338,24 @@ class BundleDriver:
             self.next_i = cur
         return self.next_i if self.next_i <= cur else None
 
-    def tick(self, now_ms, limit=None) -> int:
+    def sync_v_fill(self, journal):
+        minute = journal["model_entry_open"] // 60_000
+        if self.next_i is not None and self.next_i <= minute:
+            return  # catch-up still needs the book as it stood before the exchange fill
+        self.book.fill_v(Cand.from_dict(journal["v_quote"]), minute,
+                         float(journal["entry_qty"]), float(journal["entry_px"]))
+
+    def tick(self, now_ms, limit=None, *, v_journals=()) -> int:
         """Process every due minute (catch-up after a pause). Returns minutes processed."""
         n = 0
         while (limit is None or n < limit) and self.due(now_ms) is not None:
+            for journal in v_journals:
+                self.sync_v_fill(journal)
             if not self.process(self.next_i):
                 break
             n += 1
+        for journal in v_journals:
+            self.sync_v_fill(journal)  # also expose fills during the last processed minute
         return n
 
     def process(self, i) -> bool:
@@ -348,7 +390,7 @@ class BundleDriver:
             raise DataNotReady(f"{c.sym} 1m bar {kst(i)}")
         mk = self.m.mark(c.sym, i, forming)
         g = c.g
-        if mk is None and g == 4 and self.cfg.atomic and not forming:
+        if (mk is None or (g == 5 and not mk.get("ok", True))) and g in (4, 5) and self.cfg.atomic and not forming:
             # B live: a COMPLETED mark minute that is not published yet must not be read as the contract bar - a
             # contract wick over the stop would send a real market exit while the exchange stop (mark price) has not
             # fired. The forming minute is different: the open half reads only its open (funding / equity, no order),
@@ -356,7 +398,9 @@ class BundleDriver:
             # whole minute (every sleeve's stop update and entry) to the next tick for as long as B holds.
             raise DataNotReady(f"{c.sym} 1m mark {kst(i)}")
         mk = mk or b                                       # research astra: a missing mark minute is the contract bar
-        if g == 0:
+        if g == 5:
+            a9 = NAN  # fixed V protection
+        elif g == 0:
             a9 = self.atr1h(c.sym, i)
         elif g == 4:                                   # trail on the hour: ATR of the 1h bar closing with minute i
             a9 = self._b_atr(c.sym, i + 1) if (i + 1) % 60 == 0 and not forming else NAN
@@ -482,9 +526,29 @@ class BundleDriver:
             raw += self._d_signals(i)
         if self.cfg.b_risk_pct > 0:
             raw += self._b_signals(i)
+        if self.v is not None:
+            self.enabled.append("V")
+            v_signals = []
+            for sym in SG.S:
+                before = copy.deepcopy(self.v.states.get(sym))
+                try:
+                    sig, why = self.v.signal(sym, i, getattr(self.book, "v_filled", {}).get(sym))
+                except (DataNotReady, httpx.RequestError):
+                    # A missing V bar withdraws this symbol's quote. Other sleeves still get their minute.
+                    if before is None:
+                        self.v.states.pop(sym, None)
+                    else:
+                        self.v.states[sym] = before
+                    self.v.samples.pop(sym, None)
+                    sig, why = None, "data_not_ready"
+                if sig or why:
+                    self._note(i, "V", sym, sig, why, sig["info"] if sig else {})
+                if sig:
+                    v_signals.append(sig)
+            raw.extend(sorted(v_signals, key=lambda x: (x["info"]["confirmed"], x["sym"])))
         out = []
         for x in SG.research_order(raw):
-            f = self.m.filters(x["sym"])
+            f = x["filters"] if x["g"] == 5 else self.m.filters(x["sym"])
             if f is None:
                 self._note(i, GN[x["g"]], x["sym"], None, "no_filters", {})
                 continue
@@ -963,6 +1027,7 @@ class EnginePort:
     def __init__(self):
         self.intents: list = []
         self.line = None
+        self.v_enabled = False
         self.observe = None
         self._wait = None
 
@@ -994,19 +1059,22 @@ class EnginePort:
         for a in acts:
             c = a.get("cand")
             t = a["type"]
-            if self.observe and t in ("enter", "skip") and c is not None:
-                self.observe("intent" if t == "enter" else "book_skip", minute=i,
+            if self.observe and t in ("enter", "v_quote", "skip") and c is not None:
+                self.observe("book_skip" if t == "skip" else "intent", minute=i,
                              cid=c.cid, component=GN[c.g], sym=c.sym, side=int(c.sd),
                              reason=a.get("reason"), side_factor=a.get("side_factor"),
                              **({"h_exit": a["h_exit"]} if "h_exit" in a else {}))
-            if t == "enter":
+            if t in ("enter", "v_quote"):
                 fixed = {"qty": a["qty"], "stop_px": a["stop"], "lev": int(a["lev"])}
                 if "h_exit" in a:
                     fixed["h_exit"] = a["h_exit"]
+                if c.g == 5:
+                    fixed["v_risk_pct"] = drv.cfg.v_risk_pct
+                    fixed["v_quote"] = c.to_dict()
                 self.intents.append({"type": "enter", "sym": c.sym, "side": int(c.sd), "T": i * 60000, "model_id": i * 60000,
                                      "stop_dist": abs(a["entry"] - a["stop"]), "signal_px": a["entry"],
                                      "fixed": fixed, "cid": c.cid,
-                                     "max_age_s": 90})          # a caught-up (old) minute is never entered late
+                                     "max_age_s": 59.999 if c.g == 5 else 90})
             elif t == "stop":
                 self.intents.append({"type": "stop", "sym": c.sym, "stop_px": a["stop"], **self.owner(c)})
             elif t == "exit":
@@ -1015,7 +1083,9 @@ class EnginePort:
                 log.info("bundle skip %s %s %s (%s)", kst(i), GN[c.g], c.sym, a["reason"])
 
     def owner(self, candidate):
-        return {"owner": candidate.cid, "owner_time": candidate.i * 60_000} if self.line is not None else {}
+        if self.line is not None or self.v_enabled or getattr(candidate, "g", None) == 5:
+            return {"owner": candidate.cid, "owner_time": candidate.i * 60_000}
+        return {}
 
     def take(self):
         out, self.intents = self.intents, []
@@ -1036,13 +1106,17 @@ class BundleV5(Strategy):
         if self.cfg.b_risk_pct > 0 and os.getenv("LIVE_V6_ENTRY_MODE", "market") != "market":
             raise ValueError("B > 0 needs LIVE_V6_ENTRY_MODE=market (a breakdown short is a market order with its stop, "
                              "never a resting limit)")
+        if self.cfg.v_risk_pct and os.getenv("LIVE_V6_ENTRY_MODE", "market") != "market":
+            raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
         self.port = EnginePort()
+        self.port.v_enabled = bool(self.cfg.v_risk_pct)
         self.drv = None
         self._b_resync = {}                # B cid → [book stop, minute first seen looser on the exchange, requests]
 
     def _driver(self, ctx):
         self.port.observe = getattr(ctx, "bundle_decision", None)
         self.port.line = getattr(ctx, "line", None)
+        self.port.v_enabled = bool(self.cfg.v_risk_pct or (getattr(ctx, "meta", None) or {}).get("v_ever_enabled"))
         if self.drv is None:
             if self.market is None:
                 from ..bundle_paper import PublicREST, RestMarket
@@ -1051,6 +1125,8 @@ class BundleV5(Strategy):
         return self.drv
 
     def on_start(self, ctx):
+        if self.cfg.v_risk_pct and getattr(getattr(ctx, "cfg", None), "entry_mode", "market") != "market":
+            raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
         d = self._driver(ctx)
         if d.sizing_was is not None and d.sizing_was != d.sizing and hasattr(ctx, "notify"):
             try:
@@ -1077,7 +1153,11 @@ class BundleV5(Strategy):
                     or not 0 <= ctx.now_ms() - obs["time"] <= 90_000):
                 continue
             qty = float(pos["qty"])
-            if 0 < qty <= slot["q"] and qty == float(obs["qty"]):
+            if c.g == 5 and qty > 0 and qty == float(obs["qty"]):
+                # V re-sizes at the executable quote. Carry the confirmed fill into pooled margin and PnL.
+                slot.update(q=qty, iq=float(pos["entry_qty"]), ep=float(pos["entry_px"]),
+                            dist=abs(float(pos["entry_px"]) - slot["sl"]))
+            elif 0 < qty <= slot["q"] and qty == float(obs["qty"]):
                 slot["q"] = qty
 
     def _resync_b_stops(self, book, ctx, intents, i):
@@ -1119,6 +1199,13 @@ class BundleV5(Strategy):
 
     def on_bar_close(self, T, ctx, force=False):
         d = self._driver(ctx)
+        pending_bars = set()
+        if d.v is not None and (getattr(ctx, "meta", None) or {}).get("v_working"):
+            pending_bars = ctx.v_closed_minutes(d.m, T // 60_000)
+        for sym, confirmed in (getattr(ctx, "meta", None) or {}).get("v_filled", {}).items():
+            filled = d.book.__dict__.setdefault("v_filled", {})
+            filled[sym] = max(filled.get(sym, -1), confirmed)
+        v_journals = [j for j in getattr(ctx, "st", {}).get("pos", {}).values() if j.get("v_quote")]
         try:
             w = (ctx.meta or {}).get("wallet")
             if w is not None:
@@ -1127,8 +1214,18 @@ class BundleV5(Strategy):
             pass
         if d.next_i == T // 60_000:
             self._sync_h_quantity(d.book, ctx)
-        d.tick(T + int(d.cfg.delay_s * 1000) + 1)
+        now_ms = T + int(d.cfg.delay_s * 1000) + 1
+        if v_journals:
+            d.tick(now_ms, v_journals=v_journals)
+        else:
+            d.tick(now_ms)
         intents = self.port.take()
+        intents = [it for it in intents if not (it.get("fixed") or {}).get("v_quote") or it["T"] == T]
+        if pending_bars:
+            intents = [it for it in intents if not (q := (it.get("fixed") or {}).get("v_quote"))
+                       or (it["sym"], q["info"]["confirmed"]) not in pending_bars]
+        if d.book.halt or d.book.until >= 0:
+            intents = [it for it in intents if not (it.get("fixed") or {}).get("v_quote")]
         if d.next_i is not None:
             self._resync_b_stops(d.book, ctx, intents, d.next_i - 1)
         if not intents:                                    # no order waits behind this: use the idle minute
@@ -1138,6 +1235,11 @@ class BundleV5(Strategy):
             ctx.track_symbols(new)
         self.state = {"drv": d.state_dict()}
         return intents
+
+    def on_v_fill(self, j, ctx):
+        d = self._driver(ctx)
+        d.sync_v_fill(j)
+        self.state = {"drv": d.state_dict()}
 
     def on_live_closed(self, sym, model_entry_open, reason, t_ms, ctx) -> bool:
         d = self._driver(ctx)

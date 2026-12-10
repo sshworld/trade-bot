@@ -255,10 +255,15 @@ class SimExchange:
     def get_order(self, s, cid):
         return self.orders.get(cid)
 
+    def get_order_by_id(self, s, oid):
+        if any(f["order_id"] == str(oid) for f in self.fills[s]):
+            return next((o for o in self.orders.values() if o["id"] == str(oid)), None)
+        return None
+
     def cancel(self, s, o):
         self.stops[s] = [x for x in self.stops.get(s, []) if x["id"] != o["id"]]
 
-    def user_trades(self, s, start_ms):
+    def user_trades(self, s, start_ms, *, complete=False):
         return [f for f in self.fills[s] if f["time"] >= start_ms]
 
     def income(self, s, typ, start_ms):

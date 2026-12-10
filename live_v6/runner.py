@@ -238,6 +238,7 @@ def run(network=None):
     try:
         serve(eng, q, lambda: stop["flag"], hooks=hooks)
     finally:
+        eng.shutdown_v_orders()
         line = eng.line
         if line is not None:
             line.shutdown()

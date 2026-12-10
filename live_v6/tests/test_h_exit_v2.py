@@ -48,12 +48,14 @@ def test_opt_in_through_bundle_config():
 
 
 def test_live_release_profile_applies_to_new_h_orders(monkeypatch):
-    # 2026-12-07: every sleeve off (breakout entries removed); h_exit_v2 stays so an open H position keeps its terms.
+    # 2026-12-09: only V takes entries; open H positions keep their terms.
     profile = Path(__file__).resolve().parents[1] / "deploy" / "ssanggeuli-live.env"
     settings = dict(line.split("=", 1) for line in profile.read_text().splitlines())
     assert set(settings) == {"LIVE_V6_BUNDLE_RISK_PCT", "LIVE_V6_BUNDLE_H_EXIT_POLICY", "LIVE_V6_BUNDLE_R_LONG_ONLY",
                              "LIVE_V6_BUNDLE_R_NOTIONAL_CAP", "LIVE_V6_BUNDLE_R_EXIT_POLICY",
-                             "LIVE_V6_BUNDLE_M_SHORT_ONLY", "LIVE_V6_BUNDLE_B_NOTIONAL_CAP"}
+                             "LIVE_V6_BUNDLE_M_SHORT_ONLY", "LIVE_V6_BUNDLE_B_NOTIONAL_CAP",
+                             "LIVE_V6_BUNDLE_V_EXIT_POLICY", "LIVE_V6_BUNDLE_MARGIN", "LIVE_V6_ENTRY_MODE",
+                             "LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT"}
     monkeypatch.setenv("LIVE_V6_BUNDLE_MARGIN", "pooled")
     monkeypatch.setenv("LIVE_V6_ENTRY_MODE", "market")
     for key, value in settings.items():
