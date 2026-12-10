@@ -72,6 +72,7 @@ class BundleConfig:
     v_risk_pct: float = 0.0
     v_exit_policy: str | None = None
     v_dedicated_account: bool = False  # operator confirms manual/external orders use another account
+    v_floor_pct: float = 0.0           # V under the exchange minimum is raised to it while its stop loss ≤ this % of the wallet
 
     def __post_init__(self):
         if self.h_exit_policy not in (None, H_EXIT_V2):
@@ -112,6 +113,9 @@ class BundleConfig:
             raise ValueError("V in LIVE_V6_BUNDLE_RISK_PCT must be a finite number >= 0")
         if self.v_exit_policy not in (None, V.EXIT_POLICY):
             raise ValueError(f"unknown LIVE_V6_BUNDLE_V_EXIT_POLICY: {self.v_exit_policy!r}")
+        if (not isinstance(self.v_floor_pct, (int, float)) or isinstance(self.v_floor_pct, bool)
+                or not math.isfinite(self.v_floor_pct) or self.v_floor_pct < 0):
+            raise ValueError("LIVE_V6_BUNDLE_V_FLOOR_PCT must be a finite number >= 0")
         if self.v_risk_pct:
             if self.risk_pct is None or self.margin != "pooled" or self.v_exit_policy != V.EXIT_POLICY:
                 raise ValueError("V > 0 needs fixed RISK_PCT, MARGIN=pooled and V_EXIT_POLICY=v_exit_v1")
@@ -202,6 +206,11 @@ def sizing_from_env(env=None) -> dict:
         out["v_risk_pct"] = got["V"]
         if got["V"] > 0 and "LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT" in env:
             out["v_dedicated_account"] = env["LIVE_V6_BUNDLE_V_DEDICATED_ACCOUNT"].strip() == "1"
+        if got["V"] > 0 and "LIVE_V6_BUNDLE_V_FLOOR_PCT" in env:
+            try:
+                out["v_floor_pct"] = float(env["LIVE_V6_BUNDLE_V_FLOOR_PCT"])
+            except ValueError:
+                raise ValueError("LIVE_V6_BUNDLE_V_FLOOR_PCT is not a number") from None
         if got["V"] > 0 and env.get("LIVE_V6_ENTRY_MODE", "market") != "market":
             raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
     return out
@@ -245,7 +254,7 @@ class BundleDriver:
                              m_short_only=self.cfg.m_short_only, m_exit_policy=self.cfg.m_exit_policy,
                              b_risk_pct=self.cfg.b_risk_pct, b_notional_cap=self.cfg.b_notional_cap,
                              b_exit_policy=self.cfg.b_exit_policy,
-                             v_risk_pct=self.cfg.v_risk_pct,
+                             v_risk_pct=self.cfg.v_risk_pct, v_floor_pct=self.cfg.v_floor_pct,
                              exchange_exits=isinstance(port, EnginePort),
                              risk_mult=FIXED_RISK_MULT if self.cfg.risk_pct is not None else None)
         self._regime_fn = regime                       # replay may inject; default: V5 from BTC daily closes
@@ -293,6 +302,8 @@ class BundleDriver:
                             f" 청산 {self.cfg.b_exit_policy}")
         if self.v is not None:
             self.sizing += f" · V 평균 단가선 {self.cfg.v_risk_pct:g}% 청산 {self.cfg.v_exit_policy}"
+            if self.cfg.v_floor_pct:
+                self.sizing += f" 최소주문 올림≤{self.cfg.v_floor_pct:g}%"
         self.sizing_was = st.get("sizing")             # None: a state from before this field
         if self.cfg.b_risk_pct > 0 and self.cfg.b_notional_cap > 1:
             # the adopted design is 1 × wallet per symbol; a larger cap is allowed (the research grid went to 5) but said
@@ -1070,6 +1081,7 @@ class EnginePort:
                     fixed["h_exit"] = a["h_exit"]
                 if c.g == 5:
                     fixed["v_risk_pct"] = drv.cfg.v_risk_pct
+                    fixed["v_floor_pct"] = drv.cfg.v_floor_pct
                     fixed["v_quote"] = c.to_dict()
                 self.intents.append({"type": "enter", "sym": c.sym, "side": int(c.sd), "T": i * 60000, "model_id": i * 60000,
                                      "stop_dist": abs(a["entry"] - a["stop"]), "signal_px": a["entry"],

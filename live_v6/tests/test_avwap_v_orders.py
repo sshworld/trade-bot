@@ -19,13 +19,20 @@ class DogeTape(Tape):
         return super().klines(sym, *args) if sym == DOGE else []
 
 
+class DogeLotTape(DogeTape):
+    def filters(self, sym):                           # the exchange DOGE lot rules, so the planner floors too
+        return 1., 1., 5., self.tick
+
+
 @pytest.fixture
 def desk(offline, monkeypatch):
     now = [BASE * 60 + 5.]
     clock = lambda: now[0]
     monkeypatch.setattr(fakes, "time", SimpleNamespace(time=clock))
-    def start(pct=.5, market=None, *, dedicated=True, **kw):
-        strategy = BundleV5(market=market or Market(), cfg=config(pct))
+    def start(pct=.5, market=None, *, dedicated=True, floor=0., **kw):
+        cfg = config(pct)
+        cfg.v_floor_pct = floor
+        strategy = BundleV5(market=market or Market(), cfg=cfg)
         strategy.cfg.v_dedicated_account = dedicated
         eng = offline.engine(clock=clock, strategy=strategy, take_profit=True, enable_short=True, **kw)
         eng.startup()
@@ -34,13 +41,13 @@ def desk(offline, monkeypatch):
     return SimpleNamespace(start=start, now=now, ex=offline.inner, fx=offline.fx, backend=offline)
 
 
-def quote(eng, *, sym=DOGE, side=1, entry=.149, sl=.145, tp=.159, atr=.015, conf=BASE-2):
+def quote(eng, *, sym=DOGE, side=1, entry=.149, sl=.145, tp=.159, atr=.015, conf=BASE-2, qty=1250.):
     i = eng.now_ms() // 60_000
     c = Cand(f"V-{sym}-{i}", 5, sym, i, side, entry, sl, tp, 5, 1, 1, 5, .00001, i+HOLD,
              dict(anchor=conf-3, confirmed=conf, avwap=entry, q=sl, extreme=tp, atr=atr))
     drv = eng.strategy._driver(eng)
     drv.enabled = ["V"]
-    eng.strategy.port.handle([dict(type="v_quote", i=i, cand=c, qty=1250., entry=entry, stop=sl, lev=5,
+    eng.strategy.port.handle([dict(type="v_quote", i=i, cand=c, qty=qty, entry=entry, stop=sl, lev=5,
                                   h_exit={"name": EXIT_POLICY, "tp_px": tp})], i, drv)
     return eng.strategy.port.take()[0]
 
@@ -373,3 +380,75 @@ def test_production_order_parameters_without_transport():
         ("/fapi/v1/order", "LIMIT"), ("/fapi/v1/order", "LIMIT"), ("/fapi/v1/algoOrder", "STOP_MARKET")]
     assert calls[1][1]["timeInForce"] == "GTC" and calls[1][1]["reduceOnly"] == "true"
     assert calls[2][1]["workingType"] == "MARK_PRICE" and calls[2][1]["reduceOnly"] == "true"
+
+
+@pytest.mark.parametrize("floor, qty", [(0., None), (3., None), (3.06, D("34")), (3.1, D("34"))])
+def test_floor_raises_v_to_exchange_minimum_only_within_its_loss_cap(desk, floor, qty):
+    desk.ex.wallet = D("5")
+    eng = desk.start(market=DogeLotTape(scale=.0015), floor=floor)
+    desk.ex.price[DOGE] = D(".165")
+    desk.ex.books = {DOGE: {"bid": D(".16499"), "ask": D(".16501")}}
+    for minute in range(1, 4):
+        desk.now[0] = (BASE+minute)*60+5
+        eng.on_bar_close()
+    # 5 × 0.5% / 0.0045 = 5 lots (0.76 USDT < 5). The minimum is 34 lots: 34 × 0.0045 = 0.153 = 3.06% of the wallet.
+    orders = [o for o in desk.ex.orders.values() if o["type"] == "LIMIT"]
+    if qty is None:
+        assert not orders and not eng.st["intents"]
+    else:
+        assert [(o["price"], o["orig_qty"], o["status"]) for o in orders] == [(D(".15150"), qty, "NEW")]
+        cid = orders[0]["client_id"]
+        desk.ex.fill_limit(cid, int(qty))
+        eng.on_event(OrderUpdate(DOGE, {"c": cid, "x": "TRADE"}, eng.now_ms()))
+        p = protections(desk)
+        assert p["STOP_MARKET"]["stop_price"] == D(".147") and p["LIMIT"]["qty"] == qty and p["LIMIT"]["reduce_only"]
+        assert p["LIMIT"]["price"] == D(".1704") and p["STOP_MARKET"]["qty"] == qty and p["STOP_MARKET"]["reduce_only"]
+
+
+def test_raised_gtx_is_withdrawn_when_the_wallet_falls_below_its_cap(desk):
+    desk.ex.wallet = D("5")
+    eng = desk.start(floor=7)
+    # 5 × 0.5% / 0.01 = 2 lots; the minimum is 34 lots losing 0.34 = 6.8% of 5.
+    eng.execute([quote(eng, sl=.139, tp=.169, qty=34.)])
+    _, first = pending(eng)
+    assert desk.ex.orders[first]["orig_qty"] == 34
+    # Same terms next minute from a planner that still sees 5 USDT; the live wallet is 4.8 (cap 0.336 < 0.34).
+    desk.ex.wallet = D("4.8")
+    desk.now[0] += 60
+    eng.execute([quote(eng, sl=.139, tp=.169, qty=34.)])
+    assert desk.ex.orders[first]["status"] == "CANCELED"
+    assert not [o for o in desk.ex.open_orders(DOGE) if o["type"] == "LIMIT"]
+
+
+def test_renewal_resizes_from_the_live_wallet_and_survives_bad_account_rows(desk, monkeypatch):
+    eng = desk.start()
+    eng.execute([quote(eng, sl=.139, tp=.169, qty=500.)])      # 1000 × 0.5% / 0.01
+    _, first = pending(eng)
+    assert desk.ex.orders[first]["orig_qty"] == 500
+    desk.ex.wallet = D("500")                                   # a withdrawal: a fresh entry would size 250
+    desk.now[0] += 60
+    eng.execute([quote(eng, sl=.139, tp=.169, qty=500.)])
+    assert desk.ex.orders[first]["status"] == "CANCELED"
+    _, second = pending(eng)
+    assert desk.ex.orders[second]["orig_qty"] == 250
+    def broken():                                              # exchange.py: a USDT row without walletBalance
+        raise KeyError("walletBalance")
+    monkeypatch.setattr(desk.ex, "account", broken)
+    desk.now[0] += 60
+    eng.execute([quote(eng, sl=.139, tp=.169, qty=250.)])
+    assert desk.ex.orders[second]["status"] == "CANCELED"
+
+
+def test_floor_helper_uses_lots_and_notional_with_decimal_ceiling():
+    from live_v6.strategies.bundle_v5_avwap import v_floor_qty
+    def lift(qty, px, dist, step, minq, minn, wallet, pct):
+        return v_floor_qty(*(D(str(x)) for x in (qty, px, dist, step, minq, minn, wallet, pct)))
+    # BTC at the 12/10 line: 0.001 BTC is under 50 USDT, so two lots lose 4.887 USDT.
+    assert lift(0, 46741.5, 2443.5, .001, .001, 50, 90.25, 6) == D("0.002")
+    assert lift(0, 46741.5, 2443.5, .001, .001, 50, 90.25, 5) == 0
+    assert lift(".009", 1427.12, 45.25, .001, .001, 20, 90.25, 6) == D("0.015")
+    assert lift(".019", 1427.12, 45.25, .001, .001, 20, 90.25, 6) == D(".019")
+    assert lift(0, 46741.5, 2443.5, .001, .001, 50, 90.25, 0) == 0
+    assert lift(0, 100, 1, 1, 1, 100, 1000, 10) == 1      # exactly the minimum notional needs no extra lot
+    assert lift(0, ".1515", ".0045", 2, 1, 5, 1000, 10) == 35   # minQty 1 + 2n: 33 lots are short, 35 is valid
+    assert lift(0, ".58", ".01", 1, 1, 29, 1000, 10) == 50      # 50 × 0.58 is exactly 29 in Decimal

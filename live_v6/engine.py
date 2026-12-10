@@ -37,7 +37,7 @@ from decimal import Decimal
 from . import strategy as S
 from .events import MARKET_EVENTS, AccountUpdate, Kline, Mark, OrderUpdate, StreamStatus, Trade
 from .strategies.base import DataNotReady
-from .strategies.bundle_v5_avwap import EXIT_POLICY as V_EXIT_POLICY, HOLD as V_HOLD, LIFE as V_LIFE
+from .strategies.bundle_v5_avwap import EXIT_POLICY as V_EXIT_POLICY, HOLD as V_HOLD, LIFE as V_LIFE, v_floor_qty
 from .strategies.bundle_v5_signals import S as BUNDLE_SYMBOLS
 from .exchange import BinanceREST, ExchangeError, ExchangeUnavailable, OrderRejected, RateLimited, WouldTrigger, rules_from_info
 from .notify import Notifier
@@ -1394,6 +1394,8 @@ class V6Engine:
                 return None
             budget = D(acct["wallet"]) * D(fixed["v_risk_pct"]) / 100
             qty = (budget / distance // rules.order_step) * rules.order_step
+            qty = v_floor_qty(qty, ref, distance, rules.order_step, rules.order_min_qty, rules.min_notional,
+                              D(acct["wallet"]), D(str(fixed.get("v_floor_pct", 0))))
             sizing = replace(sizing, price_buffer=0.)  # maker limit has an exact price
         lev = int(fixed["lev"])
         why, detail = precheck_order(rules, brk, qty, ref, lev, stop_px, D(acct["available"]), side, bid=bid, mark=mark,
@@ -1452,6 +1454,7 @@ class V6Engine:
                 px, pct = D(plan["tp_px"]), D(fixed["v_risk_pct"])
                 valid = (plan["name"] == V_EXIT_POLICY and set(plan) == {"name", "tp_px"}
                          and self.v_enabled and px.is_finite() and px > 0 and pct == D(self.strategy.cfg.v_risk_pct)
+                         and D(str(fixed.get("v_floor_pct", 0))) == D(str(self.strategy.cfg.v_floor_pct))
                          and v_quote["g"] == 5 and v_quote["sym"] == sym and sym in BUNDLE_SYMBOLS
                          and v_quote["cid"] == bundle_cid and v_quote["sd"] == side
                          and v_quote["i"] == T // 60_000 and v_quote["info"]["confirmed"] < v_quote["i"]
@@ -2403,6 +2406,23 @@ class V6Engine:
         desired = {it["sym"]: it for it in intents if (it.get("fixed") or {}).get("v_quote")
                    and (T is None or it["T"] == T)}
         retained = set()
+        def sized_for_live_wallet(sym, order, fixed):
+            """Renew only what a fresh entry would size from this account read, after the daily-loss check."""
+            try:
+                acct = self.x("account")
+                if self._v_daily_guard_active():
+                    self._check_v_account(acct)
+                wallet = D(str(acct["wallet"]))
+                q = fixed["v_quote"]
+                ref, rules = D(str(q["e"])), self.rules[sym]
+                distance = abs(ref - D(str(q["sl"])))
+                budget = wallet * D(str(fixed["v_risk_pct"])) / 100
+                want = (budget / distance // rules.order_step) * rules.order_step
+                want = v_floor_qty(want, ref, distance, rules.order_step, rules.order_min_qty, rules.min_notional,
+                                   wallet, D(str(fixed.get("v_floor_pct", 0))))
+            except (ExchangeError, KeyError, TypeError, ArithmeticError):
+                return False
+            return self.entries_allowed() and order["orig_qty"] == want
         for cid, pending in list(self.st["intents"].items()):
             old = pending.get("v_quote")
             if not old or not pending.get("pending"):
@@ -2410,6 +2430,7 @@ class V6Engine:
             sym = pending["sym"]
             it = desired.get(sym)
             if (it and self.v_enabled and self.strategy.cfg.v_dedicated_account is True
+                    and D(str(it["fixed"].get("v_floor_pct", 0))) == D(str(self.strategy.cfg.v_floor_pct))
                     and self.entries_allowed() and not pending.get("withdraw")
                     and old["info"]["confirmed"] > self.meta.get("v_filled", {}).get(sym, -1)
                     and it["T"] // 60_000 == self.now_ms() // 60_000):
@@ -2421,7 +2442,8 @@ class V6Engine:
                     except ExchangeError:
                         pass
                 if (self._v_order_matches(pending, order) and order["status"] == "NEW"
-                        and order.get("executed_qty") == 0 and order["orig_qty"] == D(it["fixed"]["qty"])):
+                        and order.get("executed_qty") == 0 and order["orig_qty"] == D(it["fixed"]["qty"])
+                        and sized_for_live_wallet(sym, order, it["fixed"])):
                     pending["renewed_ms"] = it["T"]
                     pending["v_quote"] = q | {"cid": old["cid"], "i": old["i"]}
                     retained.add(sym)
