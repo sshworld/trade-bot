@@ -168,6 +168,15 @@ def test_zero_risk_differential_on_legacy_market_signals():
     assert results[0] == results[1]
 
 
+def test_same_side_quotes_are_not_capped_by_count():
+    m, port = Tape(), EnginePort()
+    d = BundleDriver(m, port, config(1), macro=[])
+    for i in range(BASE+1, BASE+4):
+        assert d.process(i)
+        quotes = [a for a in port.take() if a["type"] == "enter"]
+    assert sorted(a["sym"] for a in quotes) == sorted(SG.S) and {a["side"] for a in quotes} == {1}
+
+
 def test_paper_books_only_a_working_limit_that_trades_through(tmp_path):
     m = Tape()
     m.bars[BASE+3]["l"] = 101.1  # the first resting limit remains untouched

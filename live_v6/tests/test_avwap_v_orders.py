@@ -275,10 +275,17 @@ def test_live_minimum_quantity_and_notional_skip_without_risk_floor(desk, wallet
     assert not any(name in ("limit_postonly", "market") for name, _ in desk.fx.calls)
 
 
-def test_pending_entries_reserve_same_side_and_manual_symbol_is_untouched(desk):
+def test_same_side_v_limits_have_no_count_cap(desk):
     eng = desk.start()
     eng.execute([quote(eng), quote(eng, sym="XRPUSDT", entry=.595, sl=.585, tp=.62, atr=.05),
                  quote(eng, sym="SOLUSDT", entry=149., sl=146., tp=156., atr=10.)])
+    assert {it["sym"] for it in eng.st["intents"].values()} == {DOGE, "XRPUSDT", "SOLUSDT"}
+    assert not any(reason == "dir_cap" for _, _, reason, *_ in eng.meta.get("skip_log", []))
+
+
+def test_manual_symbol_is_untouched_next_to_pending_v_limits(desk):
+    eng = desk.start()
+    eng.execute([quote(eng), quote(eng, sym="XRPUSDT", entry=.595, sl=.585, tp=.62, atr=.05)])
     assert {it["sym"] for it in eng.st["intents"].values()} == {DOGE, "XRPUSDT"}
     desk.ex.market("SOLUSDT", "BUY", D(1), "human-position")
     desk.ex.stop("SOLUSDT", "SELL", D(120), "human-stop")

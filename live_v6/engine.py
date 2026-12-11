@@ -1263,10 +1263,6 @@ class V6Engine:
 
     def _dir_capped(self, sym, book, side) -> bool:
         cap = self.cfg.max_same_side
-        if ((self._bundle_signal_id or "").startswith("V-")
-                or any(it.get("v_quote") and it["side"] == side for it in self.st["intents"].values())
-                or any(_v_exit(j) and j["side"] == side for j in self.st["pos"].values())):
-            cap = min(cap or 2, 2)
         n = sum(1 for b in book if b["side"] == side)
         if cap and n >= cap:
             self.skip(sym, "dir_cap", f"{n} {'long' if side > 0 else 'short'} open (cap {cap})")

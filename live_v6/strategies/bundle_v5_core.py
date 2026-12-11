@@ -313,9 +313,9 @@ class Book:
                 if old.g == g:
                     sused += s["q"] * s["ep"] / L
                     gross += s["q"] * rows(old, i)[4]
-            cap = 1 if g in (1, 3) else 2
+            cap = None if g == 5 else 1 if g in (1, 3) else 2
             full = slot < 0 or (v_reservations and len(self.positions()) + len(v_reservations) >= SLOTS)
-            if conflict or count >= cap or full or (g == 2 and i - self.lastclose.get(f"{g}:{sym}", -10000000) < 60):
+            if conflict or (cap is not None and count >= cap) or full or (g == 2 and i - self.lastclose.get(f"{g}:{sym}", -10000000) < 60):
                 self._skip(g, "slot")
                 acts.append(dict(type="skip", i=i, cand=c, reason="conflict" if conflict else "cooldown" if (
                     g == 2 and count < cap and slot >= 0) else "slots"))
