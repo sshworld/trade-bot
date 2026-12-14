@@ -461,6 +461,7 @@ class V6Engine:
                        "신규 진입 중단 · 보유 포지션 손절/익절 유지 · "
                        + (f"{self.cfg.peak_dd_release_s / 3600:g}시간 뒤 자동 해제" if self.cfg.peak_dd_release_s
                           else "해제는 팀(TA 판단 후 Developer): live_v6/tools/clear_peak_halt.py"))
+            self.withdraw_v_orders("peak_dd")
 
     def skip(self, sym, reason, detail="", signal_px=None, signal_ms=None):
         day = datetime.fromtimestamp(self.now_ms() / 1000, KST).strftime("%Y-%m-%d")
@@ -1383,6 +1384,10 @@ class V6Engine:
             midpoint = (D(bk["bid"]) + D(bk["ask"])) / 2
             if abs(midpoint - D(quote["info"]["avwap"])) > D(quote["info"]["atr"]):
                 self.skip(sym, "out_of_range", "V quote more than one daily ATR from the book")
+                return None
+            touch = D(bk["ask"]) if side > 0 else D(bk["bid"])
+            if side * (ref - touch) >= 0:
+                self.skip(sym, "v_crossing", f"V quote {ref} would take the book ({'ask' if side > 0 else 'bid'} {touch})")
                 return None
             distance = side * (ref - stop_px)
             if distance < D(".012") * ref or side * (target - ref) < D("1.5") * distance:

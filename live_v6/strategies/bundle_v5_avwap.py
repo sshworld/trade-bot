@@ -7,6 +7,10 @@ from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from sys import float_info
 
 from .base import DataNotReady
+
+
+class FormingMinuteNotPublished(DataNotReady):
+    """The exchange has not published the new minute's opening price yet: retry the whole minute, keep resting quotes."""
 from .bundle_v5_signals import DAY, true_range
 
 LIFE = 14 * DAY
@@ -316,7 +320,9 @@ class Sleeve:
             return None, ""
         atr = atrs.get(quote_day, 0.)
         opening = self.market.bar(sym, i, forming=True)
-        if not opening or opening["t"] != i or not opening.get("ok", True):
+        if opening is None:
+            raise FormingMinuteNotPublished(f"{sym} V forming minute {i}")
+        if opening["t"] != i or not opening.get("ok", True):
             return None, "no_current_price"
         current = opening["o"]
         if abs(current - line.entry) > atr:

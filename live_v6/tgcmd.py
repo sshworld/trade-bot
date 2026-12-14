@@ -94,6 +94,14 @@ def status_text(eng) -> str:
                          + (" · " + " · ".join(legs) if legs else ""))
     else:
         lines.append("포지션 없음")
+    quotes = [it for it in eng.st.get("intents", {}).values() if it.get("v_quote") and it.get("pending") and not it.get("v_cleanup")]
+    if quotes:
+        lines.append(f"대기 지정가 {len(quotes)}개")
+        for it in quotes:
+            q = it["v_quote"]
+            side = "롱" if int(it.get("side", 1)) > 0 else "숏"
+            state = f" · 철회 중({it['withdraw']})" if it.get("withdraw") else ""
+            lines.append(f"  {it['sym']} {side} {it.get('qty')} @ {q['e']} · 손절 {q['sl']} · 익절 {q['tp']}{state}")
     for s, ids in m.get("cleanup_due", {}).items():
         if s in pos or any(it.get("sym") == s for it in eng.st.get("intents", {}).values()):
             continue

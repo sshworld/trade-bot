@@ -274,3 +274,13 @@ def test_first_unfilled_touch_research_and_revision_one(own_lines, tmp_path):
         assert drv.process(i)
     assert not drv.book.positions() and drv.book.audit["entries"] == 0
     assert drv.book.v_filled == {"DOGEUSDT": BASE+2}
+
+
+def test_driver_drops_a_quote_the_minute_open_already_crossed():
+    m, port = Tape(), EnginePort()
+    d = BundleDriver(m, port, config(1), macro=[])
+    entered = {}
+    for i in range(BASE+1, BASE+6):
+        assert d.process(i)
+        entered[i] = [a for a in port.take() if a["type"] == "enter"]
+    assert entered[BASE+4] and not entered[BASE+5]   # BASE+5 opens at 94, under the long quote
