@@ -525,3 +525,26 @@ def test_minute_still_unpublished_after_the_retry_window_commits_without_that_sy
     eng.on_bar_close()
     assert eng.meta["last_bar_close"] == (BASE+4)*60_000
     assert eng.strategy.drv.next_i == BASE+5
+
+
+def test_retry_verdict_holds_through_the_commit_check_at_the_window_edge(desk, monkeypatch):
+    tape = DogeTape(scale=.0015)
+    tape.bars[BASE+3]["l"] = 101.1 * .0015
+    eng = desk.start(market=tape)
+    desk.ex.price[DOGE] = D(".165")
+    desk.ex.books = {DOGE: {"bid": D(".16499"), "ask": D(".16501")}}
+    for minute in range(1, 4):
+        desk.now[0] = (BASE+minute)*60+5
+        eng.on_bar_close()
+    _, ocid = pending(eng)
+    tape.bars.pop(BASE+4)
+    desk.now[0] = (BASE+4)*60+6.499                   # the failing read decides "retry" just inside the window,
+    drv = eng.strategy._driver(eng)
+    process = drv.process
+    def late(i):                                      # the commit check runs just after it closes
+        done = process(i)
+        desk.now[0] = (BASE+4)*60+6.501
+        return done
+    monkeypatch.setattr(drv, "process", late)
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+3)*60_000 and desk.ex.orders[ocid]["status"] == "NEW"

@@ -552,6 +552,7 @@ class BundleDriver:
                         sig, why = None, "crossing"   # a GTX there would take liquidity: no quote, no margin held
                 except V.FormingMinuteNotPublished:
                     if getattr(self, "retry_minute", lambda: False)():
+                        self.retrying = True   # one verdict per attempt: the commit check must not flip it
                         raise   # judged when the read fails: a slow read past the window degrades, not retries
                     if before is None:
                         self.v.states.pop(sym, None)
@@ -1228,6 +1229,7 @@ class BundleV5(Strategy):
         d = self._driver(ctx)
         clock = getattr(ctx, "now_ms", None)
         d.retry_minute = (lambda: clock() < T + V_MINUTE_RETRY_MS) if callable(clock) else (lambda: False)
+        d.retrying = False                                 # set when a read in this attempt chose to retry
         pending_bars = set()
         if d.v is not None and (getattr(ctx, "meta", None) or {}).get("v_working"):
             pending_bars = ctx.v_closed_minutes(d.m, T // 60_000)
@@ -1249,7 +1251,7 @@ class BundleV5(Strategy):
         else:
             d.tick(now_ms)
         queued_orders = any(not (it.get("fixed") or {}).get("v_quote") for it in self.port.intents)
-        if not queued_orders and d.retry_minute() and d.next_i is not None and d.next_i <= T // 60_000:
+        if not queued_orders and (d.retrying or d.retry_minute()) and d.next_i is not None and d.next_i <= T // 60_000:
             raise DataNotReady(f"minute {kst(T // 60_000)} not committed")   # resting quotes stay; same T again
         intents = self.port.take()
         intents = [it for it in intents if not (it.get("fixed") or {}).get("v_quote") or it["T"] == T]
