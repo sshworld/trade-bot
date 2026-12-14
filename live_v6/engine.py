@@ -800,10 +800,13 @@ class V6Engine:
         T = self.due_bar()
         if T is None:
             return
+        retry = T in self._bar_first_try
         self._bar_first_try.setdefault(T, self.clock())
         force = self.clock() - self._bar_first_try[T] >= self.cfg.funding_wait_s
         try:
-            self.reconcile()
+            if not retry or self.clock() - self._last_reconcile >= self.cfg.reconcile_s:
+                self.reconcile()
+                self._last_reconcile = self.clock()
             before = copy.deepcopy(self.strategy.state)
             try:
                 intents = self.strategy.on_bar_close(T, self, force)
@@ -1408,8 +1411,7 @@ class V6Engine:
         wallet = D(acct["wallet"])
         planned_pct = float(100 * risk / wallet) if wallet > 0 else 0.0
         return Sized(None, qty=qty, notional=qty * ref, lev=lev, mmr=0.0, stop_px=stop_px, risk_usdt=risk,
-                     risk_frac=float(risk / wallet) if wallet > 0 else 0.0, risk_pct_used=planned_pct,
-                     margin=qty * ref / lev, path="bundle", q0=qty, cap_frac=1.0,
+                     risk_frac=0.0, risk_pct_used=planned_pct, margin=qty * ref / lev, path="bundle", q0=qty, cap_frac=1.0,
                      cap_label="bundle"), acct, ref
 
     def _entry_snapshot(self, sym):

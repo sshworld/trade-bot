@@ -94,7 +94,7 @@ def status_text(eng) -> str:
                          + (" · " + " · ".join(legs) if legs else ""))
     else:
         lines.append("포지션 없음")
-    quotes = [it for it in eng.st.get("intents", {}).values() if it.get("v_quote") and it.get("pending")]
+    quotes = [it for it in eng.st.get("intents", {}).values() if it.get("v_quote") and it.get("pending") and not it.get("v_cleanup")]
     if quotes:
         lines.append(f"대기 지정가 {len(quotes)}개")
         for it in quotes:

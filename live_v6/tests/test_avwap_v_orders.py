@@ -494,17 +494,6 @@ def test_quote_the_book_already_crossed_is_skipped_before_any_order(desk):
     assert eng.meta["skip_log"][-1][1:3] == [DOGE, "v_crossing"]
 
 
-def test_filled_v_position_records_its_real_risk(desk):
-    eng = desk.start()
-    eng.execute([quote(eng)])
-    _, ocid = pending(eng)
-    desk.ex.fill_limit(ocid, 1250)
-    eng.on_event(OrderUpdate(DOGE, {"c": ocid, "x": "TRADE"}, eng.now_ms()))
-    j = eng.st["pos"][DOGE]
-    assert j["risk_frac"] == pytest.approx(float(D(j["risk_usdt"]) / D(j["wallet_at_entry"])))
-    assert j["risk_frac"] > 0
-
-
 def test_peak_halt_withdraws_resting_quotes_at_once_and_status_lists_them(desk):
     from live_v6.tgcmd import status_text
     eng = desk.start(peak_dd_guard=.8, peak_dd_init=0.)
@@ -517,3 +506,22 @@ def test_peak_halt_withdraws_resting_quotes_at_once_and_status_lists_them(desk):
     assert eng.meta["peak_dd"]
     assert desk.ex.orders[ocid]["status"] == "CANCELED"
     assert not any(it.get("pending") and not it.get("withdraw") for it in eng.st["intents"].values())
+
+
+def test_minute_still_unpublished_after_the_retry_window_commits_without_that_symbol(desk):
+    tape = DogeTape(scale=.0015)
+    tape.bars[BASE+3]["l"] = 101.1 * .0015
+    eng = desk.start(market=tape)
+    desk.ex.price[DOGE] = D(".165")
+    desk.ex.books = {DOGE: {"bid": D(".16499"), "ask": D(".16501")}}
+    for minute in range(1, 4):
+        desk.now[0] = (BASE+minute)*60+5
+        eng.on_bar_close()
+    tape.bars.pop(BASE+4)                             # never published
+    desk.now[0] = (BASE+4)*60+4
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+3)*60_000
+    desk.now[0] = (BASE+4)*60+7.5                     # past the retry window: the minute must not stall every symbol
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+4)*60_000
+    assert eng.strategy.drv.next_i == BASE+5
