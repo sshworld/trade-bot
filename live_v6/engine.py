@@ -800,13 +800,10 @@ class V6Engine:
         T = self.due_bar()
         if T is None:
             return
-        retry = T in self._bar_first_try
         self._bar_first_try.setdefault(T, self.clock())
         force = self.clock() - self._bar_first_try[T] >= self.cfg.funding_wait_s
         try:
-            if not retry or self.clock() - self._last_reconcile >= self.cfg.reconcile_s:
-                self.reconcile()
-                self._last_reconcile = self.clock()
+            self.reconcile()
             before = copy.deepcopy(self.strategy.state)
             try:
                 intents = self.strategy.on_bar_close(T, self, force)

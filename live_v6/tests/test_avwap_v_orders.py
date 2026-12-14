@@ -521,7 +521,7 @@ def test_minute_still_unpublished_after_the_retry_window_commits_without_that_sy
     desk.now[0] = (BASE+4)*60+4
     eng.on_bar_close()
     assert eng.meta["last_bar_close"] == (BASE+3)*60_000
-    desk.now[0] = (BASE+4)*60+7.5                     # past the retry window: the minute must not stall every symbol
+    desk.now[0] = (BASE+4)*60+7                       # past the retry window: the minute must not stall every symbol
     eng.on_bar_close()
     assert eng.meta["last_bar_close"] == (BASE+4)*60_000
     assert eng.strategy.drv.next_i == BASE+5

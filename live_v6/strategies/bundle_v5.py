@@ -44,7 +44,7 @@ KST = timezone(timedelta(hours=9))
 NAN = float("nan")
 
 
-V_MINUTE_RETRY_MS = 7_000   # retry an unpublished minute until T+7 s; resting quotes expire at T+8 s (engine)
+V_MINUTE_RETRY_MS = 6_500   # retry an unpublished minute until T+6.5 s; resting quotes expire at T+8 s (engine)
 
 
 def kst(i_min) -> str:
@@ -551,8 +551,8 @@ class BundleDriver:
                     if sig and sig["sd"] * (opening["o"] - sig["e"]) <= 0:
                         sig, why = None, "crossing"   # a GTX there would take liquidity: no quote, no margin held
                 except V.FormingMinuteNotPublished:
-                    if getattr(self, "retry_minute", False):
-                        raise
+                    if getattr(self, "retry_minute", lambda: False)():
+                        raise   # judged when the read fails: a slow read past the window degrades, not retries
                     if before is None:
                         self.v.states.pop(sym, None)
                     else:
@@ -1226,8 +1226,8 @@ class BundleV5(Strategy):
 
     def on_bar_close(self, T, ctx, force=False):
         d = self._driver(ctx)
-        now = ctx.now_ms() if callable(getattr(ctx, "now_ms", None)) else None
-        d.retry_minute = now is not None and now < T + V_MINUTE_RETRY_MS
+        clock = getattr(ctx, "now_ms", None)
+        d.retry_minute = (lambda: clock() < T + V_MINUTE_RETRY_MS) if callable(clock) else (lambda: False)
         pending_bars = set()
         if d.v is not None and (getattr(ctx, "meta", None) or {}).get("v_working"):
             pending_bars = ctx.v_closed_minutes(d.m, T // 60_000)
@@ -1249,7 +1249,7 @@ class BundleV5(Strategy):
         else:
             d.tick(now_ms)
         queued_orders = any(not (it.get("fixed") or {}).get("v_quote") for it in self.port.intents)
-        if d.retry_minute and not queued_orders and d.next_i is not None and d.next_i <= T // 60_000:
+        if not queued_orders and d.retry_minute() and d.next_i is not None and d.next_i <= T // 60_000:
             raise DataNotReady(f"minute {kst(T // 60_000)} not committed")   # resting quotes stay; same T again
         intents = self.port.take()
         intents = [it for it in intents if not (it.get("fixed") or {}).get("v_quote") or it["T"] == T]
