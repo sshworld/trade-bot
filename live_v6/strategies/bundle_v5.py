@@ -544,6 +544,11 @@ class BundleDriver:
                 before = copy.deepcopy(self.v.states.get(sym))
                 try:
                     sig, why = self.v.signal(sym, i, getattr(self.book, "v_filled", {}).get(sym))
+                    opening = self.v.market.bar(sym, i, forming=True) if sig else None
+                    if sig and sig["sd"] * (opening["o"] - sig["e"]) <= 0:
+                        sig, why = None, "crossing"   # a GTX there would take liquidity: no quote, no margin held
+                except V.FormingMinuteNotPublished:
+                    raise
                 except (DataNotReady, httpx.RequestError):
                     # A missing V bar withdraws this symbol's quote. Other sleeves still get their minute.
                     if before is None:
@@ -1231,6 +1236,8 @@ class BundleV5(Strategy):
             d.tick(now_ms, v_journals=v_journals)
         else:
             d.tick(now_ms)
+        if d.next_i is not None and d.next_i <= T // 60_000:
+            raise DataNotReady(f"minute {kst(T // 60_000)} not committed")
         intents = self.port.take()
         intents = [it for it in intents if not (it.get("fixed") or {}).get("v_quote") or it["T"] == T]
         if pending_bars:

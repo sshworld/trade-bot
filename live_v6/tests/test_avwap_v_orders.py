@@ -459,3 +459,61 @@ def test_floor_helper_uses_lots_and_notional_with_decimal_ceiling():
     assert lift(0, 100, 1, 1, 1, 100, 1000, 10) == 1      # exactly the minimum notional needs no extra lot
     assert lift(0, ".1515", ".0045", 2, 1, 5, 1000, 10) == 35   # minQty 1 + 2n: 33 lots are short, 35 is valid
     assert lift(0, ".58", ".01", 1, 1, 29, 1000, 10) == 50      # 50 × 0.58 is exactly 29 in Decimal
+
+
+def test_unpublished_minute_keeps_the_resting_quote_and_retries_that_minute(desk):
+    tape = DogeTape(scale=.0015)
+    tape.bars[BASE+3]["l"] = 101.1 * .0015            # the resting limit stays untouched
+    eng = desk.start(market=tape)
+    desk.ex.price[DOGE] = D(".165")
+    desk.ex.books = {DOGE: {"bid": D(".16499"), "ask": D(".16501")}}
+    for minute in range(1, 4):
+        desk.now[0] = (BASE+minute)*60+5
+        eng.on_bar_close()
+    _, ocid = pending(eng)
+    hidden = tape.bars.pop(BASE+4)                    # REST has not published the new minute yet
+    desk.now[0] = (BASE+4)*60+4
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+3)*60_000
+    assert desk.ex.orders[ocid]["status"] == "NEW"
+    assert not any(it.get("withdraw") for it in eng.st["intents"].values())
+    tape.bars[BASE+4] = hidden
+    desk.now[0] += 2
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+4)*60_000
+    reasons = [r for _, _, r, *_ in eng.meta.get("skip_log", [])]
+    assert "quote_changed" in reasons and "quote_withdrawn" not in reasons   # replaced for the new AVWAP, never dropped
+
+
+def test_quote_the_book_already_crossed_is_skipped_before_any_order(desk):
+    eng = desk.start()
+    desk.ex.books = {DOGE: {"bid": D(".1479"), "ask": D(".148")}}   # long limit .149 is above the ask
+    eng.execute([quote(eng)])
+    assert not desk.ex.open_orders(DOGE) and not eng.st["intents"]
+    assert not any(name in ("limit_postonly", "stop") for name, _ in desk.fx.calls)
+    assert eng.meta["skip_log"][-1][1:3] == [DOGE, "v_crossing"]
+
+
+def test_filled_v_position_records_its_real_risk(desk):
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, ocid = pending(eng)
+    desk.ex.fill_limit(ocid, 1250)
+    eng.on_event(OrderUpdate(DOGE, {"c": ocid, "x": "TRADE"}, eng.now_ms()))
+    j = eng.st["pos"][DOGE]
+    assert j["risk_frac"] == pytest.approx(float(D(j["risk_usdt"]) / D(j["wallet_at_entry"])))
+    assert j["risk_frac"] > 0
+
+
+def test_peak_halt_withdraws_resting_quotes_at_once_and_status_lists_them(desk):
+    from live_v6.tgcmd import status_text
+    eng = desk.start(peak_dd_guard=.8, peak_dd_init=0.)
+    eng.execute([quote(eng)])
+    _, ocid = pending(eng)
+    text = status_text(eng)
+    assert "대기 지정가 1개" in text and f"{DOGE} 롱 " in text and "@ 0.149" in text
+    eng.meta.update(peak_equity="1000", wallet="790", equity="790")
+    eng._peak_guard()
+    assert eng.meta["peak_dd"]
+    assert desk.ex.orders[ocid]["status"] == "CANCELED"
+    assert not any(it.get("pending") and not it.get("withdraw") for it in eng.st["intents"].values())
