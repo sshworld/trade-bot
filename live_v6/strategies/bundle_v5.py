@@ -77,6 +77,7 @@ class BundleConfig:
     v_exit_policy: str | None = None
     v_dedicated_account: bool = False  # operator confirms manual/external orders use another account
     v_floor_pct: float = 0.0           # V under the exchange minimum is raised to it while its stop loss ≤ this % of the wallet
+    v_qvol_min: float = V.QVOL_MIN
 
     def __post_init__(self):
         if self.h_exit_policy not in (None, H_EXIT_V2):
@@ -120,6 +121,9 @@ class BundleConfig:
         if (not isinstance(self.v_floor_pct, (int, float)) or isinstance(self.v_floor_pct, bool)
                 or not math.isfinite(self.v_floor_pct) or self.v_floor_pct < 0):
             raise ValueError("LIVE_V6_BUNDLE_V_FLOOR_PCT must be a finite number >= 0")
+        if (not isinstance(self.v_qvol_min, (int, float)) or isinstance(self.v_qvol_min, bool)
+                or not math.isfinite(self.v_qvol_min) or self.v_qvol_min < 0):
+            raise ValueError("LIVE_V6_V_QVOL_MIN must be a finite number >= 0")
         if self.v_risk_pct:
             if self.risk_pct is None or self.margin != "pooled" or self.v_exit_policy != V.EXIT_POLICY:
                 raise ValueError("V > 0 needs fixed RISK_PCT, MARGIN=pooled and V_EXIT_POLICY=v_exit_v1")
@@ -143,6 +147,7 @@ def sizing_from_env(env=None) -> dict:
       LIVE_V6_BUNDLE_B_NOTIONAL_CAP=1              B notional per symbol at most this multiple of the wallet
       LIVE_V6_BUNDLE_RISK_PCT="...,V:0.5"          V maker entries at AVWAP, default 0; requires pooled margin,
                                                    global market mode and LIVE_V6_BUNDLE_V_EXIT_POLICY=v_exit_v1
+      LIVE_V6_V_QVOL_MIN                          minimum leg / prior 30-day quote-volume rate, 0 disables
 
     Anything malformed refuses to start - a variable that is set but empty included: a sizing the operator did not
     write down must never be picked silently.
@@ -215,6 +220,11 @@ def sizing_from_env(env=None) -> dict:
                 out["v_floor_pct"] = float(env["LIVE_V6_BUNDLE_V_FLOOR_PCT"])
             except ValueError:
                 raise ValueError("LIVE_V6_BUNDLE_V_FLOOR_PCT is not a number") from None
+        if got["V"] > 0 and "LIVE_V6_V_QVOL_MIN" in env:
+            try:
+                out["v_qvol_min"] = float(env["LIVE_V6_V_QVOL_MIN"])
+            except ValueError:
+                raise ValueError("LIVE_V6_V_QVOL_MIN is not a number") from None
         if got["V"] > 0 and env.get("LIVE_V6_ENTRY_MODE", "market") != "market":
             raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
     return out
@@ -230,6 +240,7 @@ class Market:
     def bar(self, sym, i, forming=False): raise NotImplementedError        # contract 1m (forming: open known)
     def mark(self, sym, i, forming=False): raise NotImplementedError       # mark-price 1m
     def funding(self, sym, i): raise NotImplementedError                   # Σ funding rates stamped in minute i
+    def qvol_rows(self, sym, interval, start, end): raise NotImplementedError
     def klines(self, sym, interval, end_i, n): raise NotImplementedError   # closed contract bars, close ≤ end_i (5/60/240/1440)
     def filters(self, sym): raise NotImplementedError                      # (step, minQty, minNotional, tick) | None
     def perpetuals(self): raise NotImplementedError                        # {sym: {"onboardDate": ms}}
@@ -273,7 +284,7 @@ class BundleDriver:
         for t, kind, eid in self.macro:
             self._macro_at.setdefault(t + 15, []).append((t, kind, eid))
         st = state or {}
-        self.v = V.Sleeve(market, st.get("v")) if self.cfg.v_risk_pct else None
+        self.v = V.Sleeve(market, st.get("v"), qvol_min=self.cfg.v_qvol_min) if self.cfg.v_risk_pct else None
         self.book = Book(fee=self.cfg.fee_mult, capital=self.cfg.capital, weights=self._weights, regime=self.regime,
                          state=st.get("book"), end=self.cfg.end, **self._book_kw)
         self.retest = {s: SG.RetestState(d) for s, d in (st.get("retest") or {}).items()}

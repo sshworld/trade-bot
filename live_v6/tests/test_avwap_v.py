@@ -42,8 +42,17 @@ class Tape(Market):
 
     def klines(self, sym, interval, end_i, n):
         self.calls.append(("klines", interval, end_i))
+        if interval == 1 and end_i <= self.start:
+            return [dict(t=t, qv=0.) for t in range(end_i-n, end_i)]
         rows = self.days if interval == SG.DAY else self.bars.values()
         return [b for b in rows if end_i - n * interval <= b["t"] < end_i]
+
+    def qvol_rows(self, sym, interval, start, end):
+        if interval == 60:
+            return [(t, sum(self.bars.get(m, {}).get("qv", 0.) for m in range(t, t+60)))
+                    for t in range(start, end, 60)]
+        rows = self.klines(sym, 1, end, end-start)
+        return [(b["t"], b["qv"] if b.get("ok", True) else np.nan) for b in rows]
 
     def filters(self, sym):
         return .001, .001, .01, self.tick
@@ -61,6 +70,11 @@ def test_release_profile_and_required_combinations():
     env = dict(line.split("=", 1) for line in profile.read_text().splitlines())
     cfg = BundleConfig(**sizing_from_env(env))
     assert (cfg.risk_pct, cfg.b_risk_pct, cfg.v_risk_pct, cfg.v_exit_policy) == ((0, 0, 0, 0), 0, 4, V.EXIT_POLICY)
+    assert cfg.v_qvol_min == BundleConfig().v_qvol_min == 0.8952299698488486
+    assert BundleConfig(**sizing_from_env(env | {"LIVE_V6_V_QVOL_MIN": "0"})).v_qvol_min == 0
+    for val in ("-1", "nan", "inf", "x"):
+        with pytest.raises(ValueError):
+            BundleConfig(**sizing_from_env(env | {"LIVE_V6_V_QVOL_MIN": val}))
     assert cfg.v_floor_pct == 6                          # 2026-12-10: 성헌 "모든 종목 다 진입할 수 있게"
     assert BundleConfig(**sizing_from_env({k: v for k, v in env.items() if k != "LIVE_V6_BUNDLE_V_FLOOR_PCT"})).v_floor_pct == 0
     assert BundleConfig(**sizing_from_env(env | {"LIVE_V6_BUNDLE_V_FLOOR_PCT": ".5"})).v_floor_pct == .5

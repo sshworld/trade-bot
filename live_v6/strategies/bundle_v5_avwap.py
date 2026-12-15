@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from sys import float_info
 
+import httpx
+
 from .base import DataNotReady
 
 
@@ -13,6 +15,7 @@ class FormingMinuteNotPublished(DataNotReady):
     """The exchange has not published the new minute's opening price yet: retry the whole minute, keep resting quotes."""
 from .bundle_v5_signals import DAY, true_range
 
+QVOL_MIN = 0.8952299698488486
 LIFE = 14 * DAY
 HOLD = 3 * DAY
 EXIT_POLICY = "v_exit_v1"
@@ -195,11 +198,12 @@ def candidate(sym, i, line, q, current, atr, tick):
 class Sleeve:
     """Closed-history adapter for the six bundle symbols. The driver snapshots states with its book."""
 
-    def __init__(self, market, states=None):
+    def __init__(self, market, states=None, *, qvol_min=QVOL_MIN):
         self.market = market
         self.states = states or {}
         self.daily = {}
         self.samples = {}
+        self.qvol_min = qvol_min
         self.last_close = {}  # display only: /signals uses the closed contract candle, without a REST read
 
     def _atrs(self, sym, day):
@@ -254,6 +258,55 @@ class Sleeve:
         if "sync" in st and (swing.confirmed is not None or b["t"] > st["sync"] + LIFE):
             st.pop("start", None)
             del st["sync"]
+
+    def _qvol_sum(self, sym, start, end, total=0.):
+        count = 0
+        first = min(end, start + (-start % 60))
+        last = max(first, end - end % 60)
+        hours = [(lo, min(last, lo + 1000 * 60), 60) for lo in range(first, last, 1000 * 60)]
+        spans = [(start, first, 1), *hours, (last, end, 1)]
+        for lo, hi, step in spans:
+            if lo >= hi:
+                continue
+            rows = self._qvol_rows(sym, step, lo, hi)
+            for t, qv in rows:
+                if math.isfinite(qv):
+                    total += qv
+                    # Counting 60 per hour differs from the reference only for missing minutes within that hour.
+                    count += step
+        return total, count
+
+    def _qvol_rows(self, sym, step, lo, hi):
+        rows = self.market.qvol_rows(sym, step, lo, hi)
+        if len(rows) == (hi - lo) // step and [t for t, _ in rows] == list(range(lo, hi, step)):
+            return rows
+        # A short page is either a transient reply or minutes the exchange never published.
+        # The same timestamps twice in a row are taken as a real gap; the reference skips missing minutes too.
+        again = self.market.qvol_rows(sym, step, lo, hi)
+        times = [t for t, _ in again]
+        if times == list(range(lo, hi, step)):
+            return again
+        if (not again or times != [t for t, _ in rows] or times != sorted(set(times))
+                or any(not lo <= t < hi or (t - lo) % step for t in times)):
+            raise DataNotReady(f"{sym} V qvol incomplete range {lo}..{hi}")
+        return again
+
+    def _qvol(self, sym, line):
+        a, conf = line.anchor, line.confirmed
+        cached = self.states.get(sym, {}).get("qvol")
+        if cached and cached[:2] == [a, conf]:
+            return cached[2] if cached[2] is not None else math.nan
+        start = max(RESEARCH_START, a - 30 * DAY)
+        try:
+            base, n_base = self._qvol_sum(sym, start, a)
+            total, n_leg = self._qvol_sum(sym, a, conf + 1, base)
+        except httpx.RequestError as exc:
+            raise DataNotReady(f"{sym} V qvol through {conf}") from exc
+        leg_rate = (total - base) / max(n_leg, 1)
+        base_rate = base / n_base if n_base > 1000 else math.nan
+        ratio = leg_rate / base_rate if base_rate > 0 else math.nan
+        self.states.setdefault(sym, {})["qvol"] = [a, conf, ratio if math.isfinite(ratio) else None]
+        return ratio
 
     def _stop(self, sym, line, end, last_bar):
         # One distribution per symbol. A restart, rollback or new pivot rebuilds from closed bars.
@@ -320,6 +373,8 @@ class Sleeve:
         line = swing.line(i)
         if line is None or (filled is not None and line.confirmed <= filled):
             return None, ""
+        if self.qvol_min and self._qvol(sym, line) < self.qvol_min:
+            return None, "weak_leg_volume"
         atr = atrs.get(quote_day, 0.)
         opening = self.market.bar(sym, i, forming=True)
         if opening is None:
