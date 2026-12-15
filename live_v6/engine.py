@@ -5482,17 +5482,10 @@ class V6Engine:
             self.emergency_flatten_all(f"API 무응답 {self.clock() - self._fault_since:.0f}s + 손절 미확인 {bad}")
 
     # ───────────────────────── loop ─────────────────────────
+    @defer_live_notices
     def tick(self, force_reconcile=True):
         """Main-loop step: REST reconcile (safety net, every `reconcile_s`, or at once after a user-stream event),
-        stream health, scheduled strategy decision."""
-        self._tick(force_reconcile)
-        try:
-            self.v_notices.flush()
-        except Exception as e:
-            log.error("Telegram notice delivery failed at end of tick: %s", type(e).__name__)
-
-    @defer_live_notices
-    def _tick(self, force_reconcile):
+        stream health, scheduled strategy decision. Queued notices go out after it (defer_live_notices)."""
         if not self.started:
             self.startup()
             if not self.started:

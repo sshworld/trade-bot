@@ -33,6 +33,11 @@ def defer_live_notices(fn):
             return fn(eng, *args, **kwargs)
         finally:
             eng._defer_notices = previous
+            if not previous:                       # outermost call: deliver what it queued
+                try:
+                    eng.v_notices.flush()
+                except Exception as e:
+                    log.error("Telegram notice delivery failed after %s: %s", fn.__name__, type(e).__name__)
     return wrapped
 
 
