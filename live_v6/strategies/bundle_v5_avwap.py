@@ -204,7 +204,6 @@ class Sleeve:
         self.daily = {}
         self.samples = {}
         self.qvol_min = qvol_min
-        self.qvol_cache = {}
         self.last_close = {}  # display only: /signals uses the closed contract candle, without a REST read
 
     def _atrs(self, sym, day):
@@ -262,31 +261,30 @@ class Sleeve:
 
     def _qvol_sum(self, sym, start, end, total=0.):
         count = 0
-        expected = start
-        for b in self._minutes(sym, start, end):
-            # A short REST page can still have the correct tail. Only explicit gaps are safe to omit.
-            while expected < b["t"]:
-                gap = self.market.bar(sym, expected)
-                if not gap or gap.get("t") != expected or gap.get("ok", True) or gap.get("forming"):
+        first = min(end, start + (-start % 60))
+        last = max(first, end - end % 60)
+        hours = [(lo, min(last, lo + 1000 * 60), 60) for lo in range(first, last, 1000 * 60)]
+        spans = [(start, first, 1), *hours, (last, end, 1)]
+        for lo, hi, step in spans:
+            if lo >= hi:
+                continue
+            rows = self.market.qvol_rows(sym, step, lo, hi)
+            if len(rows) != (hi - lo) // step:
+                raise DataNotReady(f"{sym} V qvol incomplete range {lo}..{hi}")
+            for expected, (t, qv) in zip(range(lo, hi, step), rows):
+                if t != expected:
                     raise DataNotReady(f"{sym} V qvol gap at {expected}")
-                expected += 1
-            if b["t"] != expected or b.get("forming"):
-                raise DataNotReady(f"{sym} V qvol minute {expected}")
-            expected += 1
-            if b.get("ok", True):
-                qv = b.get("qv")
-                if qv is None:
-                    raise DataNotReady(f"{sym} V qvol missing at {b['t']}")
                 if math.isfinite(qv):
                     total += qv
-                    count += 1
+                    # Counting 60 per hour differs from the reference only for missing minutes within that hour.
+                    count += step
         return total, count
 
     def _qvol(self, sym, line):
         a, conf = line.anchor, line.confirmed
-        cached = self.qvol_cache.get(sym)
-        if cached and cached[:2] == (a, conf):
-            return cached[2]
+        cached = self.states.get(sym, {}).get("qvol")
+        if cached and cached[:2] == [a, conf]:
+            return cached[2] if cached[2] is not None else math.nan
         start = max(RESEARCH_START, a - 30 * DAY)
         try:
             base, n_base = self._qvol_sum(sym, start, a)
@@ -296,7 +294,7 @@ class Sleeve:
         leg_rate = (total - base) / max(n_leg, 1)
         base_rate = base / n_base if n_base > 1000 else math.nan
         ratio = leg_rate / base_rate if base_rate > 0 else math.nan
-        self.qvol_cache[sym] = a, conf, ratio
+        self.states.setdefault(sym, {})["qvol"] = [a, conf, ratio if math.isfinite(ratio) else None]
         return ratio
 
     def _stop(self, sym, line, end, last_bar):

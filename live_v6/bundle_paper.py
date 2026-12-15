@@ -183,6 +183,18 @@ class RestMarket(Market):
         return float(rows[-1]["fundingRate"]), self._ivh.get(sym, 8.0)
 
     # ── higher timeframes ──
+    def qvol_rows(self, sym, interval, start, end):
+        limit = (end - start) // interval
+        if end > self.complete_upto() or not 1 <= limit <= 1000:
+            raise DataNotReady(f"{sym} V qvol range {start}..{end}")
+        try:
+            rows = self.r.get("/fapi/v1/klines", {"symbol": sym, "interval": IV[interval],
+                                                 "startTime": start * 60000, "endTime": end * 60000 - 1,
+                                                 "limit": limit})
+            return [(int(row[0]) // 60000, float(row[7])) for row in rows]
+        except (httpx.RequestError, ValueError, TypeError, IndexError, KeyError) as exc:
+            raise DataNotReady(f"{sym} V qvol through {end}") from exc
+
     def klines(self, sym, interval, end_i, n):
         key = (sym, interval, end_i, n)
         if key not in self._kl:

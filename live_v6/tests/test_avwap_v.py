@@ -47,6 +47,13 @@ class Tape(Market):
         rows = self.days if interval == SG.DAY else self.bars.values()
         return [b for b in rows if end_i - n * interval <= b["t"] < end_i]
 
+    def qvol_rows(self, sym, interval, start, end):
+        if interval == 60:
+            return [(t, sum(self.bars.get(m, {}).get("qv", 0.) for m in range(t, t+60)))
+                    for t in range(start, end, 60)]
+        rows = self.klines(sym, 1, end, end-start)
+        return [(b["t"], b["qv"] if b.get("ok", True) else np.nan) for b in rows]
+
     def filters(self, sym):
         return .001, .001, .01, self.tick
 

@@ -240,6 +240,7 @@ class Market:
     def bar(self, sym, i, forming=False): raise NotImplementedError        # contract 1m (forming: open known)
     def mark(self, sym, i, forming=False): raise NotImplementedError       # mark-price 1m
     def funding(self, sym, i): raise NotImplementedError                   # Σ funding rates stamped in minute i
+    def qvol_rows(self, sym, interval, start, end): raise NotImplementedError
     def klines(self, sym, interval, end_i, n): raise NotImplementedError   # closed contract bars, close ≤ end_i (5/60/240/1440)
     def filters(self, sym): raise NotImplementedError                      # (step, minQty, minNotional, tick) | None
     def perpetuals(self): raise NotImplementedError                        # {sym: {"onboardDate": ms}}

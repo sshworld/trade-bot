@@ -1,10 +1,12 @@
 """V entry gate against v_revalidate/final/run.py qvol_of."""
+import json
 import math
 
 import httpx
 import numpy as np
 import pytest
 
+from live_v6.bundle_paper import RestMarket
 from live_v6.strategies import bundle_v5_avwap as V
 from .test_avwap_v import BASE, Tape
 
@@ -25,16 +27,16 @@ def reference(qv, anchor, conf):
 @pytest.mark.parametrize("count,rate", [(1000, 3), (1001, 3), (43200, 3), (43200, 0)])
 @pytest.mark.parametrize("leg", [[4, np.nan, 0, 8], [np.nan], [5]])
 def test_reference_bounds_and_counts(count, rate, leg):
-    anchor = 43201
+    anchor = count
     conf = anchor + len(leg) - 1
     qv = np.full(conf + 2, np.nan)
-    qv[0] = qv[-1] = 1e9
-    qv[1:1+count] = rate
+    qv[-1] = 1e9
+    qv[:count] = rate
     qv[anchor:conf+1] = leg
     origin = V.RESEARCH_START
     market = Tape()
-    market.klines = lambda sym, interval, end, n: [
-        dict(t=t, qv=qv[t-origin]) for t in range(end-n, end)]
+    market.qvol_rows = lambda sym, interval, start, end: [
+        (t, qv[t-origin:t-origin+interval].sum()) for t in range(start, end, interval)]
     line = V.Line(origin+anchor, origin+conf, 1, 100, 110)
     actual = V.Sleeve(market)._qvol(SYM, line)
     expected = reference(qv, anchor, conf)
@@ -47,9 +49,14 @@ class History(Tape):
         self.rate = rate
         self.reads = 0
 
+    def qvol_rows(self, sym, interval, start, end):
+        self.reads += 1
+        if interval == 60:
+            return [(t, self.rate * 60) for t in range(start, end, 60)]
+        return super().qvol_rows(sym, interval, start, end)
+
     def klines(self, sym, interval, end_i, n):
         if interval == 1 and end_i <= BASE:
-            self.reads += 1
             return [dict(t=t, qv=self.rate) for t in range(end_i-n, end_i)]
         return super().klines(sym, interval, end_i, n)
 
@@ -64,37 +71,41 @@ def test_gate_and_cache(rate):
         assert before[0]
         result = sleeve.signal(SYM, i)
         assert result == ((None, "weak_leg_volume") if rate == 300 else before)
-    assert market.reads == 14  # research origin clips the first window
-    assert sleeve.states == legacy.states
-    assert V.Sleeve(market, sleeve.states).signal(SYM, BASE+4) == result
-    assert market.reads == 28
+        assert market.reads == 2
+    saved = json.loads(json.dumps(sleeve.states, allow_nan=False))
+    assert saved[SYM]["qvol"] == [BASE, BASE+2, 202./rate if rate > 0 else None]
+    assert V.Sleeve(market, saved).signal(SYM, BASE+4) == result
+    assert market.reads == 2
 
 
 @pytest.mark.parametrize("failure", ["timeout", "http", "empty", "short", "forming"])
 def test_unconfirmed_base_gap_retries_without_caching(failure):
-    market = History(300.)
-    read = market.klines
+    market = History(100.)
+    read = market.qvol_rows
 
-    def broken(sym, interval, end, n):
-        rows = read(sym, interval, end, n)
-        if interval == 1 and end <= BASE:
-            if failure == "timeout":
-                raise V.DataNotReady("timeout")
-            if failure == "http":
-                raise httpx.ReadTimeout("timeout")
-            if failure == "empty":
-                return []
-            if failure == "short":
-                return rows[1:]
-            rows[0]["forming"] = True
-        return rows
+    def broken(sym, interval, start, end):
+        if failure == "timeout":
+            raise V.DataNotReady("timeout")
+        if failure == "http":
+            raise httpx.ReadTimeout("timeout")
+        rows = read(sym, interval, start, end)
+        if failure == "empty":
+            return []
+        if failure == "short":
+            return rows[:1] + rows[2:]
+        return rows[:-1] + [(end, 0.)]
 
-    market.klines = broken
     sleeve = V.Sleeve(market)
+    market.qvol_rows = broken
     with pytest.raises(V.DataNotReady):
         sleeve.signal(SYM, BASE+3)
-    market.klines = read
-    assert sleeve.signal(SYM, BASE+3) == (None, "weak_leg_volume")
+    market.qvol_rows = read
+    assert sleeve.signal(SYM, BASE+3)[0]
+    market.qvol_rows = broken
+    assert sleeve.signal(SYM, BASE+4)[0]
+    with pytest.raises(V.DataNotReady):
+        sleeve.signal(SYM, BASE+6)
+    assert sleeve.states[SYM]["qvol"][:2] == [BASE, BASE+2]
 
 
 def test_weak_reversal_replaces_previous_quote_and_recomputes_once():
@@ -104,20 +115,59 @@ def test_weak_reversal_replaces_previous_quote_and_recomputes_once():
     assert sleeve.signal(SYM, BASE+6) == (None, "weak_leg_volume")
     assert sleeve.states[SYM]["swing"]["confirmed"] == BASE+5
     assert sleeve.signal(SYM, BASE+7) == (None, "weak_leg_volume")
-    assert market.reads == 28
+    assert market.reads == 5
 
 
 def test_equal_threshold_passes_and_explicit_missing_minutes_do_not_count():
     market = History(202.)
-    read = market.klines
-
-    def with_gap(sym, interval, end, n):
-        rows = read(sym, interval, end, n)
-        if interval == 1 and end <= BASE:
-            rows[0].update(ok=False, qv=1e9)
-        return rows
-
-    market.klines = with_gap
     sleeve = V.Sleeve(market, qvol_min=1.)
     assert sleeve.signal(SYM, BASE+3)[0]
-    assert sleeve.qvol_cache[SYM] == (BASE, BASE+2, 1.)
+    assert sleeve.states[SYM]["qvol"] == [BASE, BASE+2, 1.]
+    market.bars[BASE+1].update(ok=False, qv=1e9)
+    assert sleeve._qvol_sum(SYM, BASE, BASE+3) == (306., 2)
+
+
+def test_rest_ranges_parity_and_restart():
+    origin = V.RESEARCH_START
+    anchor = 30 * V.DAY + 17
+    conf = anchor + 3 * V.DAY + 24
+    qv = np.random.default_rng(42).uniform(1, 500, conf+2)
+    qv[16] = qv[-1] = 1e7
+    calls = []
+
+    class Feed:
+        def get(self, path, params):
+            assert path == "/fapi/v1/klines"
+            step = {"1m": 1, "1h": 60}[params["interval"]]
+            start = params["startTime"] // 60000 - origin
+            end = (params["endTime"] + 1) // 60000 - origin
+            assert (end-start) == params["limit"] * step
+            assert params["limit"] <= (59 if step == 1 else 1000)
+            calls.append(step)
+            return [[(origin+t)*60000, 0, 0, 0, 0, 0, (origin+t+step)*60000-1, str(qv[t:t+step].sum())]
+                    for t in range(start, end, step)]
+
+    market = RestMarket(Feed(), clock=lambda: (origin+conf+1)*60)
+    line = V.Line(origin+anchor, origin+conf, 1, 100, 110)
+    sleeve = V.Sleeve(market)
+    ratio = sleeve._qvol(SYM, line)
+    assert ratio == pytest.approx(reference(qv, anchor, conf), rel=1e-9)
+    assert calls == [1, 60, 1, 1, 60, 1]
+    calls.clear()
+    assert sleeve._qvol(SYM, line) == ratio
+    restored = V.Sleeve(market, json.loads(json.dumps(sleeve.states)))
+    assert restored._qvol(SYM, line) == ratio
+    assert not calls
+
+
+def test_long_hour_range_is_chunked_at_1000_hours():
+    from live_v6.strategies import bundle_v5_avwap as V
+    calls = []
+    class M:
+        def qvol_rows(self, sym, step, lo, hi):
+            calls.append((step, (hi - lo) // step))
+            return [(t, 1.0) for t in range(lo, hi, step)]
+    s = V.Sleeve(M(), qvol_min=0.5)
+    total, count = s._qvol_sum("BTCUSDT", 0, 2500 * 60)
+    assert [c for c in calls if c[0] == 60] == [(60, 1000), (60, 1000), (60, 500)]
+    assert count == 2500 * 60 and total == 2500
