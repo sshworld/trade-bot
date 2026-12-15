@@ -211,14 +211,18 @@ URL would overwrite within 60 s. `tests/test_deadman.py::test_build_without_hear
 
 ## Telegram
 Env `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (both required; without them messages are only logged).
-Messages (Korean): 🚨 incidents · 🟢 entry (symbol, side, qty, fill, stop, leverage, risk) · 🔵/🔴 exit (reason, qty,
-entry → exit, stop, net PnL, R, fees, funding) · 📊 daily settlement at 00:00 KST · 💓 heartbeat every 4 h.
+The 4-hour status and the 00:00 KST settlement show wallet, equity, unrealized PnL, and results for the KST day,
+week (Monday start), and calendar month. The settlement distinguishes wallet change from net PnL on closed trades.
+V entries show the fill, protective prices, risk, and holding deadline. Closes show the reason, net USDT and R,
+fees, funding, and the wallet before and after booking. Heartbeats, resting-limit updates, the 30-minute signal wait,
+and shutdown are silent. A settings change appears in the start message.
+Read-only commands are `/status`, `/today`, `/pnl`, `/trades`, `/signals`, and `/help` (also `/more`).
 **Only the live (mainnet) bot ever sends to Telegram** (`Notifier.mode == "live"`, set by `runner.tg_mode` only for
 `LIVE_V6_NETWORK=mainnet`; the default mode is not live). Testnet, tests, replay and tools never call the Telegram API,
 even with the env vars set. Every message that would be sent is appended to the alerts log
 (`LIVE_V6_ALERT_LOG`, default `/var/lib/live_v6/<network>_alerts.jsonl`; also written in live mode) — one JSON line:
 `event_ts` (what triggered it: touch/signal for entries, exit fill for exits, fault start for transient alerts,
 else = decision), `decision_ts` (engine clock when it decided to send), `delay_s`, `type` (alert/entry/exit/daily/
-heartbeat/start/resume/…), `mode`, `sent`, full `text`.
+heartbeat/start/resume/…), `mode`, `sent`, `silent`, full `text`.
 Go-live: `LIVE_V6_NETWORK=mainnet python -m live_v6 --telegram-check` sends ONE confirmation message (refuses in
 any other mode). `tools/tg_e2e.py` only prints/logs the message set (never sends).

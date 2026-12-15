@@ -19,7 +19,8 @@ log = logging.getLogger("live_v6.notify")
 ENV_TOKEN, ENV_CHAT = "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"
 LIVE = "live"
 KINDS = (("🚨", "alert"), ("🟢", "entry"), ("🔵", "exit"), ("🔴", "exit"), ("⚪", "partial_exit"), ("📊", "daily"),
-         ("💓", "heartbeat"), ("▶️", "start"), ("✅", "resume"), ("⚠️", "review"), ("ℹ️", "info"))
+         ("💓", "heartbeat"), ("▶️", "start"), ("⏹", "stop"), ("📌", "limit_placed"), ("📭", "limit_withdrawn"),
+         ("⏸", "signal_wait"), ("✅", "resume"), ("⚠️", "review"), ("ℹ️", "info"))
 
 
 def kind_of(text: str) -> str:
@@ -62,9 +63,9 @@ class Notifier:
     def missing_env(self) -> list[str]:
         return [n for n, v in ((ENV_TOKEN, self.token), (ENV_CHAT, self.chat_id)) if not v]
 
-    def _record(self, text, kind, event_ms, decision_ms, sent):
+    def _record(self, text, kind, event_ms, decision_ms, sent, silent):
         rec = {"event_ts": _iso(event_ms), "decision_ts": _iso(decision_ms), "delay_s": round((decision_ms - event_ms) / 1000, 3),
-               "type": kind, "mode": self.mode, "sent": sent, "text": text}
+               "type": kind, "mode": self.mode, "sent": sent, "silent": silent, "text": text}
         self.records.append(rec)
         del self.records[:-1000]
         if self.log_path:
@@ -75,7 +76,8 @@ class Notifier:
                 log.error("alert log write failed: %s", e)
         return rec
 
-    def send(self, text: str, kind: str | None = None, event_ms: int | None = None, decision_ms: int | None = None) -> bool:
+    def send(self, text: str, kind: str | None = None, event_ms: int | None = None,
+             decision_ms: int | None = None, silent: bool = False) -> bool:
         text = self.prefix + text
         decision_ms = int(decision_ms if decision_ms is not None else time.time() * 1000)
         event_ms = int(event_ms if event_ms is not None else decision_ms)
@@ -85,13 +87,15 @@ class Notifier:
         ok = False
         if self.live and self.configured:        # the ONLY path to the Telegram API
             try:
-                self.post(f"https://api.telegram.org/bot{self.token}/sendMessage",
-                          {"chat_id": self.chat_id, "text": text[:4000]}, self.timeout)
+                data = {"chat_id": self.chat_id, "text": text[:4000]}
+                if silent:
+                    data["disable_notification"] = "true"
+                self.post(f"https://api.telegram.org/bot{self.token}/sendMessage", data, self.timeout)
                 ok = True
             except Exception as e:  # noqa: BLE001  (the token is in the URL: never log the exception text)
                 self.failed += 1
                 log.error("telegram send failed: %s", type(e).__name__)
-        self._record(text, kind, event_ms, decision_ms, ok)
+        self._record(text, kind, event_ms, decision_ms, ok, silent)
         return ok
 
     def alert(self, title: str, detail: str = "", event_ms: int | None = None, decision_ms: int | None = None) -> bool:
@@ -103,8 +107,9 @@ class NullNotifier(Notifier):
     def __init__(self):
         super().__init__("", "", mode="null")
 
-    def send(self, text, kind=None, event_ms=None, decision_ms=None) -> bool:
+    def send(self, text, kind=None, event_ms=None, decision_ms=None, silent: bool = False) -> bool:
         decision_ms = int(decision_ms if decision_ms is not None else time.time() * 1000)
         self.sent.append(self.prefix + text)
-        self._record(self.prefix + text, kind or kind_of(text), int(event_ms or decision_ms), decision_ms, False)
+        event_ms = int(event_ms if event_ms is not None else decision_ms)
+        self._record(self.prefix + text, kind or kind_of(text), event_ms, decision_ms, False, silent)
         return False

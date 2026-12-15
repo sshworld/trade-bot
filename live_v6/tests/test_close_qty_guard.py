@@ -171,6 +171,10 @@ def test_sol_1103_missing_remainder_stays_open_then_completes_after_restart(offl
     offline.fx.inject("income", income, times=99)
     eng.record_close(SOL, "stop_loss")
     assert SOL in eng.st["pos"] and not eng.meta.get("trades")
+    assert _hold_alerts(eng) == []
+    first_hold = j["close_hold_since_ms"]
+    monkeypatch.setattr(eng, "now_ms", lambda: first_hold + 60_000)
+    eng.record_close(SOL, "stop_loss")
     assert len(_hold_alerts(eng)) == 1 and "3.39" in _hold_alerts(eng)[0] and "1.69" in _hold_alerts(eng)[0]
     assert not (tmp_path / "t_trades.jsonl").exists()
     saved = json.loads((offline.store_path).read_text())
@@ -263,7 +267,7 @@ def test_scheme_e_time_exit_after_tp1_holds_until_multifill_remainder_arrives(of
     clk.off += 24 * 3600 + 5
     eng.reconcile()                                         # time exit runs, userTrades has no closing fill yet
     assert offline.amt(DOGE) == 0 and DOGE in eng.st["pos"] and not eng.meta.get("trades")
-    assert len(_hold_alerts(eng)) == 1
+    assert _hold_alerts(eng) == []
     (raw,) = [f for f in offline.inner.fills if f["symbol"] == DOGE and f["order_id"] not in known]
     parts = _split(raw, 3)
     mode["show"] = "first"
@@ -276,7 +280,7 @@ def test_scheme_e_time_exit_after_tp1_holds_until_multifill_remainder_arrives(of
     assert rec["reason"] == "time_exit" and rec["reason"] != "daily_loss_halt" and not rec.get("fills_incomplete")
     assert _exit_qty(rec) == D(rec["entry_qty"])
     assert D(next(x["qty"] for x in rec["exit_legs"] if x["order_id"] == str(raw["order_id"]))) == D(raw["qty"])
-    assert len(_hold_alerts(eng)) == 1                      # the held close warned once; the completion is the exit notice
+    assert _hold_alerts(eng) == []                         # the missing fills arrived inside the grace period
 
 
 @pytest.mark.parametrize("scheme", ["legacy", "e"])

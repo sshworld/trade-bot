@@ -500,7 +500,7 @@ def test_peak_halt_withdraws_resting_quotes_at_once_and_status_lists_them(desk):
     eng.execute([quote(eng)])
     _, ocid = pending(eng)
     text = status_text(eng)
-    assert "대기 지정가 1개" in text and f"{DOGE} 롱 " in text and "@ 0.149" in text
+    assert "대기 지정가 1개" in text and "DOGE 롱 " in text and "@ 0.149" in text
     eng.meta.update(peak_equity="1000", wallet="790", equity="790")
     eng._peak_guard()
     assert eng.meta["peak_dd"]

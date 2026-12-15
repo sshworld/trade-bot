@@ -362,7 +362,7 @@ def test_qty_floor_entry_end_to_end_btc_live_case(offline, caplog):
     assert j["qty"] == "0.001" and offline.inner.open_orders("BTCUSDT")
     line = next(m for m in (r.getMessage() for r in caplog.records) if m.startswith("qty_floor BTCUSDT"))
     assert "0.001" in line and "1.4" in line and "3%" in line
-    assert any("qty_floor" in m for m in eng.tg.sent) and eng.meta["floor_log"][-1][1] == "BTCUSDT"
+    assert any("최소 주문 수량 적용" in m for m in eng.tg.sent) and eng.meta["floor_log"][-1][1] == "BTCUSDT"
 
 
 def test_min_qty_loss_over_3pct_skips_without_orders(offline):

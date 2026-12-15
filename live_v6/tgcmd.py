@@ -1,8 +1,8 @@
-"""Read-only Telegram commands for the live (mainnet) bot: /status, /today, /more (alias /help). No trading commands
+"""Read-only Telegram commands for the live (mainnet) bot. No trading commands
 (user: /halt and /resume not needed). /chart is not offered (needs matplotlib + extra REST klines on the VPS).
 
   * mainnet only: runner starts it only when the notifier is live AND configured; never in testnet / tests / replay.
-  * only chat id ALLOWED_CHAT (성헌) is answered; every command (any chat) is logged: who / when / what / accepted.
+  * only chat id ALLOWED_CHAT (성헌) is answered; every command (any chat) is audited without storing chat identifiers.
   * long-poll getUpdates (timeout 50 s) on a daemon thread; replies go out on a second daemon thread. The engine
     thread only builds the reply text from in-memory state (no REST, no blocking) via `poll()` (runner loop hook).
   * any failure (network, 409 conflict, bad JSON) is logged by type only (the token is in the URL) with backoff;
@@ -15,132 +15,197 @@ import queue
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 
 import httpx
 
+from . import tgtext as tg
+from .rules import D
+from .strategies.bundle_v5_avwap import LIFE
+from .strategies.bundle_v5_signals import DAY
+
 log = logging.getLogger("live_v6.tgcmd")
 ALLOWED_CHAT = 7450291244
-KST = timezone(timedelta(hours=9))
-COMMANDS = {"/status": "잔고·봇 상태·포지션(진입가/손절)·오늘 손익·돌파까지 거리", "/today": "오늘(KST) 결산", "/more": "명령 목록"}
+COMMANDS = {
+    "/status": "지갑·평가 금액, 포지션과 대기 지정가",
+    "/today": "오늘의 청산과 진입하지 못한 신호",
+    "/pnl": "오늘·이번 주·이번 달 손익과 최근 7일 내역",
+    "/trades": "최근 청산 10건과 합계",
+    "/signals": "종목별 진입 신호와 대기 사유",
+    "/help": "조회 명령 목록 (/more도 가능)",
+}
 
 
-def _kst(ms) -> str:
-    return datetime.fromtimestamp(int(ms) / 1000, KST).strftime("%m-%d %H:%M") if ms else "-"
+def _protection(eng, s, j):
+    lines = []
+    obs = getattr(eng, "protection_snapshot", {}).get(s)
+    if not obs or obs["cid"] != j.get("cid"):
+        lines.append("    거래소 보호 주문 대조 대기")
+        return lines
+    legs = []
+    for suffix, key, qty, label in (("t1", "tp1", "q1", "1차 익절"), ("t2", "tp2", "q2", "2차 익절")):
+        order = obs["legs"].get(suffix)
+        target = (j.get("tp") or {}).get(key)
+        planned = (D(j["tp"][qty]) - D(j.get("tp_revisions", {}).get(suffix, {}).get("filled") or 0)) if target else None
+        if order:
+            display = f"{label} {order['qty']} @ {order['px']}"
+            if target and (D(order["qty"]) != planned or D(order["px"]) != D(target)):
+                display += f" (계획 {planned} @ {target} · 불일치)"
+            if suffix == "t2" and not j.get("h_exit", {}).get("tp2_r", eng.cfg.tp2_r):
+                display += " · 잔여 주문 취소 확인 대기"
+            legs.append(display)
+        elif j.get(key + "_done") and target:
+            legs.append(f"{label} 체결 · 잔량 {obs['qty']}")
+        elif target:
+            fallback = (j.get("tp_market_cids") or {}).get(suffix)
+            detail = "시장가 체결 확인 대기" if fallback else "거래소 주문 확인 대기"
+            sent = j.get("tp_market_check", {}).get(suffix, {}).get("sent_ms")
+            if fallback and sent is not None:
+                detail += f" ({max(0, (eng.now_ms() - sent) // 1000)}초)"
+            legs.append(f"{label} {planned} @ {target} {detail}")
+    if eng.cfg.take_profit and not j.get("tp"):
+        legs.append("익절 계획 확인 대기")
+    if j.get("tp1_done") and (j.get("tp") or {}).get("tp1") and not (j.get("tp") or {}).get("tp2"):
+        legs.append("잔량 추적 손절")
+    lines.append(f"    거래소 대조 {tg.stamp(obs['time'])} KST · 손절 {obs['stop'] or '미확인'}"
+                 + (" · " + " · ".join(legs) if legs else ""))
+    return lines
 
 
-def _d(x, default="0") -> Decimal:
-    try:
-        return Decimal(str(x if x not in (None, "") else default))
-    except Exception:  # noqa: BLE001
-        return Decimal(default)
-
-
-def today_pnl(eng) -> tuple[Decimal, int, Decimal]:
-    day = datetime.fromtimestamp(eng.now_ms() / 1000, KST).strftime("%Y-%m-%d")
-    trades = [t for t in eng.meta.get("trades", [])
-              if datetime.fromtimestamp(int(t["closed_ms"]) / 1000, KST).strftime("%Y-%m-%d") == day]
-    realised = sum((_d(t["net"]) for t in trades), Decimal(0))
-    w, w0 = _d(eng.meta.get("wallet")), _d(eng.meta.get("day_start_wallet") or eng.meta.get("wallet"))
-    return realised, len(trades), w - w0
-
-
-def status_text(eng) -> str:
-    m = eng.meta
-    state = (f"⛔ 중단: {m['halted']}" if m.get("halted") else "✅ 진입 가능" if eng.entries_allowed()
-             else "⏸ 진입 보류: " + ", ".join(eng.blocks))
-    lines = [f"📟 상태 {_kst(eng.now_ms())} KST",
-             f"잔고 {_d(m.get('wallet')):.2f} USDT · 평가 {_d(m.get('equity') or m.get('wallet')):.2f} USDT",
-             state,
-             f"4h 마감 반영: {_kst(m.get('last_bar_close'))} KST"]
-    pos = eng.st.get("pos", {})
-    if pos:
-        lines.append(f"포지션 {len(pos)}개")
-        for s, j in pos.items():
-            mk = eng.marks.get(s)
-            up = f" · 현재 {mk} (미실현 {(_d(mk) - _d(j['entry_px'])) * _d(j['qty']) * int(j.get('side', 1)):+.4f})" if mk is not None else ""
-            side = "롱" if int(j.get("side", 1)) > 0 else "숏"
-            lines.append(f"  {s} {side} {j['qty']} @ {j['entry_px']} · 손절 {j['stop_px']}{up}")
-            obs = getattr(eng, "protection_snapshot", {}).get(s)
-            if not obs or obs["cid"] != j.get("cid"):
-                lines.append("    거래소 보호 주문 대조 대기")
+@tg.safe_text("📟 상태 · 상세 정보 확인 지연")
+def status_text(eng):
+    now = eng.now_ms()
+    report = tg.MoneyReport(eng.meta, tg.local_time(now).date())
+    lines = [f"📟 상태 {tg.stamp(now)} KST", report.balance, report.periods(), report.change, tg.entry_state(eng)]
+    positions = tg.open_positions(eng)
+    count = eng._open_position_count()
+    lines.append(f"포지션 {count}개" if count else "포지션 없음")
+    for sym, j in positions.items():
+        lines.append("  " + tg.position_line(eng, sym, j, detailed=True))
+        lines.extend(_protection(eng, sym, j))
+    limits = tg.resting(eng)
+    lines.append(f"대기 지정가 {len(limits)}개" if limits else "대기 지정가 없음")
+    lines.extend("  " + tg.limit_line(it, detailed=True) for it in limits.values())
+    lines.extend(tg.operational_lines(eng))
+    for sym in eng.meta.get("cleanup_due", {}):
+        if sym not in positions and not any(it.get("sym") == sym for it in eng.st.get("intents", {}).values()):
+            lines.append(f"{tg.coin(sym)} 잔여 주문 정리 확인 대기")
+    interval = getattr(eng.strategy, "decision_interval_ms", None)
+    cadence = tg.duration(interval) if interval else None
+    if interval and interval < 60_000:
+        cadence = f"{interval / 1000:g}초"
+    last = eng.meta.get("last_bar_close")
+    lines.append("마지막 판단 " + (tg.stamp(last) + " KST" if last is not None else "대기 중")
+                 + (f" ({cadence}마다)" if cadence else " (실시간)"))
+    if hasattr(eng.strategy, "trigger"):
+        distances = []
+        for sym in eng.cfg.symbols:
+            mark = tg.current_price(eng, sym)
+            if mark is None or sym in positions:
                 continue
-            legs = []
-            for suffix, key, qty in (("t1", "tp1", "q1"), ("t2", "tp2", "q2")):
-                order = obs["legs"].get(suffix)
-                target = (j.get("tp") or {}).get(key)
-                planned = (_d(j["tp"][qty]) - _d(j.get("tp_revisions", {}).get(suffix, {}).get("filled"))) if target else None
-                if order:
-                    display = f"{key.upper()} {order['qty']} @ {order['px']}"
-                    if target and (_d(order["qty"]) != planned or _d(order["px"]) != _d(target)):
-                        display += f" (계획 {planned} @ {target} · 불일치)"
-                    if suffix == "t2" and not j.get("h_exit", {}).get("tp2_r", eng.cfg.tp2_r):
-                        display += " · 잔여 주문 취소 확인 대기"
-                    legs.append(display)
-                elif j.get(key + "_done") and target:
-                    legs.append(f"{key.upper()} 체결 · 잔량 {obs['qty']}")
-                elif target:
-                    fallback = (j.get("tp_market_cids") or {}).get(suffix)
-                    detail = f"시장가 체결 확인 대기 {fallback}" if fallback else "거래소 주문 확인 대기"
-                    sent = j.get("tp_market_check", {}).get(suffix, {}).get("sent_ms")
-                    if fallback and sent is not None:
-                        detail += f" ({max(0, (eng.now_ms() - sent) // 1000)}초)"
-                    legs.append(f"{key.upper()} {planned} @ {target} {detail}")
-            if eng.cfg.take_profit and not j.get("tp"):
-                legs.append("익절 계획 확인 대기")
-            if j.get("tp1_done") and (j.get("tp") or {}).get("tp1") and not (j.get("tp") or {}).get("tp2"):
-                legs.append("잔량 추적 손절")
-            lines.append(f"    거래소 대조 {_kst(obs['time'])} KST · 손절 {obs['stop'] or '미확인'}"
-                         + (" · " + " · ".join(legs) if legs else ""))
-    else:
-        lines.append("포지션 없음")
-    quotes = [it for it in eng.st.get("intents", {}).values() if it.get("v_quote") and it.get("pending") and not it.get("v_cleanup")]
-    if quotes:
-        lines.append(f"대기 지정가 {len(quotes)}개")
-        for it in quotes:
-            q = it["v_quote"]
-            side = "롱" if int(it.get("side", 1)) > 0 else "숏"
-            state = f" · 철회 중({it['withdraw']})" if it.get("withdraw") else ""
-            lines.append(f"  {it['sym']} {side} {it.get('qty')} @ {q['e']} · 손절 {q['sl']} · 익절 {q['tp']}{state}")
-    for s, ids in m.get("cleanup_due", {}).items():
-        if s in pos or any(it.get("sym") == s for it in eng.st.get("intents", {}).values()):
-            continue
-        lines.append(f"  {s} 잔여 주문 정리 확인 대기" + (f" · {', '.join(ids)}" if ids else ""))
-    r, n, dw = today_pnl(eng)
-    lines.append(f"오늘(KST) 실현 {r:+.4f} USDT ({n}건) · 잔고 변화 {dw:+.4f}")
-    dist = []
-    trig = getattr(eng.strategy, "trigger", None)
-    for s in eng.cfg.symbols:
-        mk = eng.marks.get(s)
-        if trig is None or mk is None or s in pos:
-            continue
-        try:
-            t = trig(s, eng)
-        except Exception:  # noqa: BLE001
-            t = None
-        if t:
-            dist.append((float(t) / float(mk) - 1, s, t))
-    if dist:
-        lines.append("돌파까지: " + " · ".join(f"{s.removesuffix('USDT')} {d * 100:+.2f}%" for d, s, _ in sorted(dist)))
+            target = eng.strategy.trigger(sym, eng)
+            if target:
+                distances.append((tg.distance(target, mark), tg.coin(sym)))
+        if distances:
+            lines.append("돌파까지: " + " · ".join(f"{s} {pct:+.2f}%" for pct, s in sorted(distances)))
     return "\n".join(lines)
 
 
-def today_text(eng) -> str:
-    day = datetime.fromtimestamp(eng.now_ms() / 1000, KST).strftime("%Y-%m-%d")
-    return eng.daily_summary(day).replace("📊 일일 결산", "📊 오늘 결산 (진행 중)", 1)
+def today_text(eng):
+    day = tg.local_time(eng.now_ms()).date()
+    return eng.daily_summary(day.isoformat()).replace("📊 일일 결산", "📊 오늘 결산 (진행 중)", 1)
 
 
-def more_text() -> str:
-    return "명령 목록 (조회 전용)\n" + "\n".join(f"{c} — {d}" for c, d in COMMANDS.items()) + "\n(차트 명령은 지원하지 않아요)"
+def pnl_text(eng):
+    report = tg.MoneyReport(eng.meta, tg.local_time(eng.now_ms()).date())
+    lines = ["📊 기간별 거래 순손익 (KST)", report.balance, report.change,
+             report.today.line("오늘", full=True), report.week.line("이번 주", full=True),
+             report.month.line("이번 달", full=True), "최근 7일"]
+    for offset in range(7):
+        day = report.day - timedelta(days=offset)
+        lines.append(tg.Period(report.by_day.get(day, [])).line(day.strftime("%m-%d")))
+    return "\n".join(lines)
 
 
+def trades_text(eng):
+    recent = sorted(eng.meta.get("trades", []), key=lambda t: int(t["closed_ms"]), reverse=True)[:10]
+    lines = ["최근 청산 내역 (KST)", tg.balance_line(eng.meta)]
+    if not recent:
+        lines.append("청산 내역 없음")
+    lines.extend(f"{tg.stamp(t['closed_ms'])} {tg.trade_line(t)}" for t in recent)
+    lines.append(tg.Period(recent).line("합계"))
+    return "\n".join(lines)
+
+
+def _signal(eng, driver, sym):
+    if driver is None or driver.v is None:
+        return "데이터 대기"
+    v = driver.v
+    state = v.states.get(sym, {})
+    swing = state.get("swing", {})
+    minute = state.get("next")
+    conf, trend = swing.get("confirmed"), swing.get("trend")
+    consumed = max(eng.meta.get("v_filled", {}).get(sym, -1), getattr(driver.book, "v_filled", {}).get(sym, -1))
+    if conf is not None and (conf <= consumed or (minute is not None and minute > conf + LIFE)):
+        text = "선 사용 완료"
+        candle = v.last_close.get(sym)
+        if not candle or minute != candle[0] + 1 or trend not in (1, -1):
+            return text + " · 다음 꺾임 데이터 대기"
+        _, atrs = v.daily.get(sym, (None, {}))
+        atr = atrs.get(minute - minute % DAY)
+        pivot = swing.get("high" if trend > 0 else "low")
+        if not pivot or not atr or not candle[1]:
+            return text + " · 다음 꺾임 데이터 대기"
+        target = D(pivot["pivot"]) - trend * 2 * D(atr)
+        remaining = max(0, -trend * tg.distance(target, candle[1]))
+        return text + f" · 다음 꺾임 확정까지 약 {remaining:.1f}%"
+    note = eng.v_notices.signals.get(sym, {})
+    why = note.get("why")
+    if why in ("history_warmup", "atr_warmup", "bar_gap", "no_current_price", "data_not_ready", "no_filters"):
+        return "데이터 대기 · " + tg.skip_name(why)
+    if why:
+        why = "v_crossing" if why == "crossing" else why
+        return f"신호 대기(걸 수 없음: {tg.skip_name(why, tg.side_name(note.get('side')))})"
+    if conf is not None and swing.get("active"):
+        return "신호 대기 · 지정가 조건 확인 중"
+    return "데이터 대기"
+
+
+def signals_text(eng):
+    positions, limits = tg.open_positions(eng), tg.resting(eng)
+    driver = None
+    failed = False
+    try:
+        if hasattr(eng.strategy, "_driver"):
+            driver = eng.strategy._driver(eng)
+    except Exception:
+        log.exception("Telegram signal driver unavailable")
+        failed = True
+    lines = ["종목별 진입 신호"]
+    for sym in eng.cfg.symbols:
+        try:
+            if sym in positions:
+                state = "보유 중"
+            elif sym in limits:
+                state = "대기 지정가 @ " + str(limits[sym]["pending"]["price"])
+            else:
+                state = "확인 실패" if failed else _signal(eng, driver, sym)
+        except Exception:
+            log.exception("Telegram signal view failed (%s)", sym)
+            state = "확인 실패"
+        lines.append(f"{tg.coin(sym)} · {state}")
+    return "\n".join(lines)
+
+
+def more_text():
+    return "조회 명령 목록\n" + "\n".join(f"{cmd} — {description}" for cmd, description in COMMANDS.items())
+
+
+@tg.safe_text("⚠️ 명령 처리 실패 · 잠시 후 다시 조회해 주세요")
 def reply_for(eng, text: str) -> str:
-    cmd = (text or "").strip().split()[0].split("@")[0].lower() if (text or "").strip() else ""
-    if cmd == "/status":
-        return status_text(eng)
-    if cmd == "/today":
-        return today_text(eng)
-    return more_text()                                   # /more, /help, /start, anything else
+    cmd = text.strip().split()[0].split("@")[0].lower() if text and text.strip() else ""
+    handler = {"/status": status_text, "/today": today_text, "/pnl": pnl_text,
+               "/trades": trades_text, "/signals": signals_text}.get(cmd)
+    return handler(eng) if handler else more_text()
 
 
 class CommandBot:
@@ -189,7 +254,9 @@ class CommandBot:
         frm = msg.get("from") or {}
         ok = chat == self.allowed
         rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "msg_ts": msg.get("date"),
-               "chat_id": chat, "from_id": frm.get("id"), "username": frm.get("username"), "text": text[:100], "accepted": ok}
+               "username": frm.get("username"), "text": text.split()[0].split("@")[0], "accepted": ok}
+        if rec["text"] not in (*COMMANDS, "/more", "/start"):
+            rec["text"] = "미등록 명령"
         self._log(rec)
         if ok:
             self.inbox.put((chat, text))
@@ -197,7 +264,7 @@ class CommandBot:
     def _log(self, rec):
         self.records.append(rec)
         del self.records[:-200]
-        log.warning("tg command %s from chat %s (%s) %s", rec["text"], rec["chat_id"], rec.get("username"),
+        log.warning("tg command %s %s", rec["text"],
                     "accepted" if rec["accepted"] else "IGNORED (not allowed)")
         if self.log_path:
             try:
@@ -218,7 +285,7 @@ class CommandBot:
                 backoff = 5.0
             except Exception as e:  # noqa: BLE001  (never the exception text: the token is in the URL)
                 self.errors += 1
-                log.error("telegram commands: getUpdates failed (%s) → retry in %.0fs", str(e)[:60] if isinstance(e, RuntimeError) else type(e).__name__, backoff)
+                log.error("telegram commands: getUpdates failed (%s) → retry in %.0fs", type(e).__name__, backoff)
                 self.stop_flag.wait(backoff)
                 backoff = min(backoff * 2, 120.0)
 
@@ -251,9 +318,9 @@ class CommandBot:
                 return
             try:
                 out = reply_for(self.eng, text)
-            except Exception as e:  # noqa: BLE001
-                log.exception("telegram command %s failed", text[:20])
-                out = f"⚠️ 명령 처리 실패 ({type(e).__name__})"
+            except Exception:  # noqa: BLE001
+                log.exception("telegram command failed")
+                out = "⚠️ 명령 처리 실패"
             self.outbox.put((chat, out))
 
 

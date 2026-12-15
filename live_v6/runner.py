@@ -258,4 +258,4 @@ def run(network=None):
         cmd.stop()
     for st in streams:
         st.stop()
-    eng.tg.send("⏹ live_v6 종료 (거래소 손절은 그대로 유지)")
+    eng.notify("⏹ 봇 종료 · 거래소 손절 유지", silent=True)

@@ -66,7 +66,7 @@ def D(x):
 
 def alert_pct(eng):
     a = next(m for m in eng.tg.sent if "🟢 진입" in m)
-    return D(a.rsplit("(", 1)[1].split("%")[0])
+    return D(a.split("(지갑의 ", 1)[1].split("%", 1)[0])
 
 
 def stop_out(offline, eng, sym):

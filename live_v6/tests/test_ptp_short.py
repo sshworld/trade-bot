@@ -140,7 +140,7 @@ def test_btc_short_tp1_then_time_exit_R_from_entry_qty(offline, tmp_path):
     assert [(x["price"], x["qty"]) for x in rec["exit_legs"]] == [("77390.6", "0.001"), ("77260.9", "0.002")]
     assert abs(D(rec["exit_px_avg"]) - D("77304.1333")) < D("0.001")
     assert D(rec["actual_risk_pct"]) == _risk_pct("0.003", "78521.2", "79651.8", "116.97033846") == D(line["actual_risk_pct"])
-    assert "1.020R" in sent[-1] and "수량 0.003" in sent[-1]
+    assert "+1.02R" in sent[-1] and "순손익 +3.46 USDT" in sent[-1]
     assert D(line["R_net"]).quantize(D("0.001")) == D(rec["R"]) and line["qty"] == "0.003"
     assert line["exit_legs"] == rec["exit_legs"] and line["tp1_qty"] == "0.001"
 
@@ -158,7 +158,7 @@ def test_xrp_alert_R_equals_record_R(offline, tmp_path):
     assert D(rec["net"]) == D("2.28231045")
     assert rec["R"] == "0.489" and rec["entry_qty"] == "171.6" and rec["tp1_frac_actual"] == "0.5000"
     assert D(line["R_net"]).quantize(D("0.001")) == D(rec["R"])          # was 0.9065
-    assert "0.489R" in sent[-1]
+    assert "+0.49R" in sent[-1]
     assert D(line["qty"]) == D("171.6")
     assert D(line["actual_risk_pct"]) == D(rec["actual_risk_pct"]) == _risk_pct("171.6", "1.2614", "1.2886", "116.75172996")
 

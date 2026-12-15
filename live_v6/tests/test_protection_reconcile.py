@@ -129,7 +129,7 @@ def test_ambiguous_market_tp_does_not_close_second_half_on_stale_position(offlin
     logged = [r for r in lines(tmp_path, "protection") if r["event"] == "tp_lookup" and r["order_path"] == "market"]
     assert logged and logged[-1]["order_id"] == offline.inner.get_order(DOGE, logged[-1]["client_id"])["id"]
     message = status_text(restored)
-    assert "TP1 체결 · 잔량 50" in message and "잔량 추적 손절" in message
+    assert "1차 익절 체결 · 잔량 50" in message and "잔량 추적 손절" in message
 
 
 def test_tp_ratio_is_compared_to_actual_exchange_quantity(offline):
@@ -269,7 +269,7 @@ def test_unobserved_tp_market_polls_with_backoff_and_alerts_once(offline, monkey
     assert seen == [cid, cid]
     assert offline.amt(DOGE) == 100 and len(_stops(offline)) == 1
     assert sum("시장가 체결 미확인" in msg for msg in offline.notifiers[-1].sent) == 1
-    assert cid in status_text(restored) and "180초" in status_text(restored)
+    assert "시장가 체결 확인 대기 (180초)" in status_text(restored) and cid not in status_text(restored)
 
 
 def test_status_values_short_unrealized_pnl_in_its_closing_direction(offline):
@@ -278,7 +278,7 @@ def test_status_values_short_unrealized_pnl_in_its_closing_direction(offline):
     j = eng.st["pos"][DOGE]
     eng.marks[DOGE] = Decimal(j["entry_px"]) - Decimal("0.001")
     message = status_text(eng)
-    assert f"{DOGE} 숏 100" in message and "미실현 +0.1000" in message
+    assert "DOGE 숏 100" in message and "미실현 +0.10 USDT" in message
 
 
 def test_expired_zero_fill_tp_child_restores_once_after_positive_proof(offline, tmp_path):

@@ -24,7 +24,7 @@ class Capture(Notifier):
     def __init__(self):
         super().__init__("", "")
 
-    def send(self, text, kind=None, event_ms=None, decision_ms=None):
+    def send(self, text, kind=None, event_ms=None, decision_ms=None, silent=False):
         self.sent.append(text)
         return True
 

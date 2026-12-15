@@ -44,7 +44,7 @@ def test_entry_places_tp1_half_at_plus_1r(offline):
     assert t["side"] == "SELL" and t["reduce_only"] and D(t["qty"]) == 50 and t["client_id"] == j["cid"] + "t1"
     assert D(t["stop_price"]) == _tp1_px(eng, j) == D(j["tp"]["tp1"]) and j["tp"]["tp2"] is None
     assert len(_stops(offline)) == 1
-    assert "익절 TP1" in offline.notifiers[-1].sent[-1] or any("익절 TP1" in s for s in offline.notifiers[-1].sent)
+    assert any(f"1차 익절 {j['tp']['tp1']}" in s for s in offline.notifiers[-1].sent)
 
 
 def test_tp1_fill_moves_stop_to_breakeven_and_trail_never_below(offline):
