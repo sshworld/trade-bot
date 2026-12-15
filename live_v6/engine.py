@@ -317,8 +317,8 @@ class V6Engine:
                 self.v_notices.enqueue(text, kind=kind, event_ms=event_ms, silent=silent)
                 return False
             sent = self.tg.send(text, kind=kind, event_ms=event_ms, decision_ms=self.now_ms(), silent=silent)
-            if sent and kind == "start":
-                self.meta.pop("pending_sizing_from", None)
+            if sent and kind == "start" and self.meta.pop("pending_sizing_from", None) is not None:
+                self.save()
             return sent
         except Exception as e:  # a sender exception can include the bot URL
             log.error("Telegram notification failed: %s", type(e).__name__)
@@ -4762,12 +4762,7 @@ class V6Engine:
         self.meta.setdefault("trades", []).append(rec)
         del self.meta["trades"][:-1000]
         self.save()
-        try:
-            account = self.x("account", report_only=True)
-        except Exception as e:
-            log.warning("Close notice account read failed: %s", type(e).__name__)
-            account = None
-        self.notify(tgtext.close(self, j, rec, t_x, account), kind="exit", event_ms=t_x)
+        self.notify(tgtext.close(self, j, rec, t_x, None), kind="exit", event_ms=t_x)   # no extra REST read here
         self._emit("trades", lambda: dict(self._trade_line(j, rec, entry_fills, exit_fills, t_x), outcome=rec["outcome"],
                                           **({"external": True, "external_qty": rec.get("external_qty")} if extra else {})))
         self.check_halts(daily=False)   # daily-loss check runs at the end of reconcile

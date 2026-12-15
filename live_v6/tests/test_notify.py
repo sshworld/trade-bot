@@ -79,9 +79,9 @@ def test_entry_and_exit_messages():
     wallet = eng.ex.wallet
     assert wallet != Decimal(eng.meta["wallet"])
     for part in ("청산 DOGE 롱", "20봉 채널 청산", "보유", f"순손익 {Decimal(trade['net']):+.2f} USDT",
-                 f"({Decimal(trade['R']):+.2f}R)", f"지갑 {wallet - Decimal(trade['net']):.2f} → {wallet:.2f}",
-                 "수수료", "펀딩", "평가"):
+                 f"({Decimal(trade['R']):+.2f}R)", "수수료", "펀딩"):
         assert part in ex, (part, ex)
+    assert "지갑" not in ex          # no extra account read at booking; the 4h status / daily summary show the wallet
     assert any(d["text"] == ex for _, d in post.calls)          # really handed to the sender
 
 
@@ -192,3 +192,20 @@ def test_telegram_check_live_only_one_message(capsys):
     assert telegram_check(Notifier("1:T", "42", post=post, mode="testnet")) == 2 and not post.calls
     assert telegram_check(Notifier("1:T", "42", post=post, mode="live")) == 0
     assert len(post.calls) == 1 and "연결 확인" in post.calls[0][1]["text"]
+
+
+def test_real_http_sender_never_blocks_the_caller(monkeypatch):
+    import threading
+    from live_v6 import notify as N
+    gate, posted = threading.Event(), []
+    def slow(url, data, timeout):
+        gate.wait(5)
+        posted.append(data)
+    monkeypatch.setattr(N, "_http_post", slow)
+    n = N.Notifier("t", "c", mode="live")
+    t0 = time.monotonic()
+    assert n.send("📌 test", silent=True)
+    assert time.monotonic() - t0 < .5 and not posted       # queued, the trading thread moves on
+    gate.set()
+    n.drain(2)
+    assert posted and posted[0]["disable_notification"] == "true"

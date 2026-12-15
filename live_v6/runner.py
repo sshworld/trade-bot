@@ -259,3 +259,6 @@ def run(network=None):
     for st in streams:
         st.stop()
     eng.notify("⏹ 봇 종료 · 거래소 손절 유지", silent=True)
+    drain = getattr(eng.tg, "drain", None)
+    if callable(drain):
+        drain(5.0)

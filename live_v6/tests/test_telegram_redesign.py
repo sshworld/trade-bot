@@ -193,7 +193,7 @@ def test_failed_booking_account_read_omits_balance_and_preserves_trading_state(m
     monkeypatch.setattr(eng.ex, "account", unavailable)
     assert eng.close(DOGE, "bundle_time")
     closed, = payloads(post, "🔵")
-    assert reads == [True] and "지갑" not in closed["text"] and "미실현" not in closed["text"]
+    assert reads == [] and "지갑" not in closed["text"] and "미실현" not in closed["text"]   # no REST read at booking
     assert "보유 기한 만료" in closed["text"] and len(eng.meta["trades"]) == 1 and eng.entries_allowed()
 
 
@@ -224,8 +224,7 @@ def test_owned_fill_distances_and_booking_wallet_without_withdrawal(desk, tmp_pa
     assert D(eng.meta["wallet"]) != w
     assert rec["reason"] == rec["outcome"] == lines(tmp_path, "trades")[-1]["outcome"] == "bundle_time"
     assert "보유 기한 만료 · 72시간 보유" in closed["text"] and rec["reason"] not in closed["text"]
-    assert f"지갑 {w - D(rec['net']):.2f} → {w:.2f} USDT" in closed["text"]
-    assert f"평가 {w:.2f} USDT (지갑 {w:.2f} · 미실현 +0.00)" in closed["text"]
+    assert "지갑" not in closed["text"] and f"순손익 {D(rec['net']):+.2f} USDT" in closed["text"]
     for command in ("/today", "/trades"):
         assert "보유 기한 만료" in tgcmd.reply_for(eng, command) and "bundle_time" not in tgcmd.reply_for(eng, command)
     assert f"순손익 {D(rec['net']):+.2f} USDT ({D(rec['R']):+.2f}R)" in closed["text"]
