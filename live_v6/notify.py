@@ -51,7 +51,7 @@ class Notifier:
         self.timeout = timeout
         self.post = post or _http_post
         self._background = post is None            # real HTTP: deliver on a worker thread, never block trading
-        self._queue: queue.Queue = queue.Queue()
+        self._queue: queue.Queue = queue.Queue(maxsize=500)   # Telegram down for long: drop, never grow without bound
         self._worker: threading.Thread | None = None
         self.sent: list[str] = []
         self.records: list[dict] = []
@@ -97,8 +97,12 @@ class Notifier:
                 data["disable_notification"] = "true"
             if self._background:
                 self._start_worker()
-                self._queue.put(data)
-                ok = True                        # queued; the worker retries and logs failures
+                try:
+                    self._queue.put_nowait(data)
+                    ok = True                    # queued; the worker retries and logs failures
+                except queue.Full:
+                    self.failed += 1
+                    log.error("telegram queue full: message dropped")
             else:
                 ok = self._post(data)
         self._record(text, kind, event_ms, decision_ms, ok, silent)
