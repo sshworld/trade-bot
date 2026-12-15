@@ -295,6 +295,21 @@ except Exception:
   return $rc
 }
 
+request_pause() {
+  PAUSE_FILE="$(dirname "$STATE")/DEPLOY_PAUSE"
+  # Create a fresh root-owned file (umask 022), never truncate a link in the bot's directory.
+  rm -f -- "$PAUSE_FILE"
+  (set -C; : > "$PAUSE_FILE")
+  log "pause requested"
+}
+
+clear_pause() {
+  [ -n "$PAUSE_FILE" ] || return 0
+  rm -f -- "$PAUSE_FILE" || return 1
+  PAUSE_FILE=""
+  log "pause cleared"
+}
+
 wait_quiet() {      # planned restarts only: no entry in flight (state.intents empty — this includes resting post-only entries)
   local i c
   for i in $(seq 1 "$INTENT_TRIES"); do
@@ -383,8 +398,12 @@ do_rollback() {    # $1 = reason, $2 = auto(1: failure path, no waiting) / manua
   fi
   log "ROLLBACK to $prev ($(release_sha "$prev")) (reason: $reason)"
   if [ "$auto" != 1 ]; then
-    [ $DRY = 1 ] && log "DRY-RUN: entry-in-flight check now: $(state_counts)" || \
+    if [ $DRY = 1 ]; then
+      log "DRY-RUN: entry-in-flight check now: $(state_counts)"
+    else
+      request_pause
       wait_quiet || die "an entry stayed in flight — manual rollback refused, nothing changed" 11
+    fi
   fi
   if ! verify_stops; then
     [ "$auto" = 1 ] && stop_and_alert "stops NOT verified before rollback ($reason)" 5
@@ -394,6 +413,7 @@ do_rollback() {    # $1 = reason, $2 = auto(1: failure path, no waiting) / manua
   swap_to "$prev" || stop_and_alert "symlink swap to $prev failed during rollback ($reason)" 6
   echo "$bad" > "$APP/PREVIOUS"
   if restart_and_verify "$SIM_RB_FAIL" "$halt"; then
+    clear_pause
     log "rollback to $prev verified"
   else
     revoke_marker "$prev" "rollback target failed its own verification ($reason)" || log "could not revoke the marker of $prev"
@@ -425,9 +445,10 @@ print("\n".join("- " + l for l in lines[:30]) + ("\n… (+%d)" % (len(lines) - 3
 PY
 }
 
-CHANGED=0; ALERTED=0; STAGE=""
+CHANGED=0; ALERTED=0; STAGE=""; PAUSE_FILE=""
 on_exit() {        # safety net: an unexpected exit (set -e) after the release was swapped must never go unnoticed
   local rc=$?
+  clear_pause || log "ERROR: failed to remove $PAUSE_FILE"
   [ -n "$STAGE" ] && rm -rf "$STAGE"
   if [ "$rc" -ne 0 ] && [ "$CHANGED" = 1 ] && [ "$ALERTED" = 0 ]; then
     ALERTED=1
@@ -575,6 +596,7 @@ print('import ok: strategy', name)" "$STRAT" \
       log "$APP/$SHA already installed (reusing; marker $(marker_ok "$SHA" && echo present || echo absent))"
     fi
     # 5. quiet point: no entry in flight, stops verified — then restart at once
+    request_pause
     for attempt in 1 2 3; do      # an entry can start while stops are checked → re-check right before the swap
       wait_quiet || refuse "an entry stayed in flight for $(( INTENT_TRIES * INTENT_WAIT ))s ($(state_counts))" 11
       verify_stops || refuse "exchange stops NOT verified for every open position" 5
@@ -592,6 +614,7 @@ print('import ok: strategy', name)" "$STRAT" \
       ALERTED=1; refuse "symlink swap to $SHA failed (current=$(current_dir)) — no restart" 2
     fi
     if restart_and_verify "$SIM_FAIL" "$PRE_HALT"; then
+      clear_pause
       write_pending "$SHA" "$SHA" "$STRAT" "$PRE_HALT" "$VERIFIED_MSG"
       tg_send "✅ [CI 배포·$TARGET] 배포 완료 — ${SHA:0:12} (전략 $STRAT)
 이전 릴리스: ${CUR:0:12} · 검증: $VERIFIED_MSG

@@ -1,5 +1,6 @@
 # CI v2 설치 절차서 — main 머지 → 테스트 → 실서버 자동 배포
 
+> `DEPLOY_PAUSE` 변경을 적용하려면 서버에 `ci_deploy.sh`를 다시 설치해야 합니다.
 > 이 문서는 **절차만** 적는다. 아래 명령은 아직 아무것도 실행되지 않았다(2026-11-16 작성 시점).
 > `<VPS>` = Vultr 서버 주소, 저장소 = `sshworld/trade-bot`. 서버 관리는 `ssh ops@<VPS>` + `sudo` 로만 한다
 > (root 는 forced command 전용).

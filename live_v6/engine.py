@@ -215,6 +215,9 @@ class V6Engine:
         self.cfg = settings or Settings()
         self._static_symbols = frozenset(self.cfg.symbols)
         self.store = store or MemoryStore()
+        state_path = getattr(self.store, "path", None)
+        self.pause_file = os.getenv("LIVE_V6_PAUSE_FILE") or (
+            os.path.join(os.path.dirname(state_path), "DEPLOY_PAUSE") if state_path else None)
         self.tg = notifier or Notifier()
         self.clock = clock or time.time
         self.sleep = sleep or time.sleep
@@ -424,8 +427,25 @@ class V6Engine:
                            f"{r}: {self.blocks[r]} · 거래소 손절 유지",
                            event_ms=int(self._block_since.get(r, now) * 1000))
 
+    def _pause_requested(self) -> bool:
+        return bool(self.pause_file and os.path.exists(self.pause_file))
+
+    def _check_deploy_pause(self):
+        paused = self._pause_requested()
+        if paused != bool(self.meta.get("deploy_pause")):
+            # Persist the transition so a restart under the same flag does not repeat the notice.
+            if paused:
+                self.meta["deploy_pause"] = True
+            else:
+                self.meta.pop("deploy_pause", None)
+            self.save()
+            self.notify("⏸ 배포 준비 · 대기 지정가 잠시 내림" if paused else "▶️ 배포 준비 해제", silent=True)
+        if paused:
+            self.withdraw_v_orders("deploy_pause")
+
     def entries_allowed(self) -> bool:
-        return not self.blocks and not self.meta.get("halted") and not self.meta.get("peak_dd")
+        return (not self.blocks and not self.meta.get("halted") and not self.meta.get("peak_dd")
+                and not self._pause_requested())
 
     def halt(self, reason):
         if not self.meta.get("halted"):
@@ -1461,6 +1481,9 @@ class V6Engine:
 
     def _enter(self, sym, stop_dist: Decimal, T: int, model_id=None, signal_px=None, side: int = 1, fixed=None,
                bundle_cid=None) -> bool:
+        if self._pause_requested():
+            self.skip(sym, "deploy_pause")
+            return False
         if self.line is not None and self.line.owns(sym):
             self.skip(sym, "line_occupied")
             return False
@@ -1649,6 +1672,9 @@ class V6Engine:
         self.save()                                         # journal the intent BEFORE sending
         if v_quote or self.cfg.entry_mode == "postonly_timeout":
             return self._postonly_start(sym, side, sz, cid, intent, pre)
+        if self._pause_requested():
+            self._postonly_abandon(sym, cid, intent, "deploy_pause", "paused during pre-arm")
+            return False
         try:
             o = self.submit_market(sym, "BUY" if side > 0 else "SELL", sz.qty, cid, reduce_only=False)
         except OrderRejected as e:                          # DEFINITIVE rejection: nothing was opened → undo everything
@@ -2426,6 +2452,8 @@ class V6Engine:
                 return False
             return self.entries_allowed() and order["orig_qty"] == want
         for cid, pending in list(self.st["intents"].items()):
+            if self._pause_requested():
+                break  # tick owns withdrawal, enter records the skip for each current quote
             old = pending.get("v_quote")
             if not old or not pending.get("pending"):
                 continue
@@ -2487,6 +2515,9 @@ class V6Engine:
                         return False
             except ExchangeError as e:
                 self._postonly_abandon(sym, cid, intent, "postonly_quote_unavailable", str(e)[:120])
+                return False
+            if self._pause_requested():
+                self._postonly_abandon(sym, cid, intent, "deploy_pause", "paused during preflight")
                 return False
             if quote and (quote["i"] != self.now_ms() // 60_000 or not self.entries_allowed()):
                 self._postonly_abandon(sym, cid, intent, "quote_expired", "GTX no longer admissible after pre-arm")
@@ -5490,6 +5521,7 @@ class V6Engine:
             self.startup()
             if not self.started:
                 return
+        self._check_deploy_pause()
         backoff = self.rate_backoff()
         account = None
         if self._v_daily_guard_active():

@@ -548,3 +548,85 @@ def test_retry_verdict_holds_through_the_commit_check_at_the_window_edge(desk, m
     monkeypatch.setattr(drv, "process", late)
     eng.on_bar_close()
     assert eng.meta["last_bar_close"] == (BASE+3)*60_000 and desk.ex.orders[ocid]["status"] == "NEW"
+
+
+def test_deploy_pause_withdraws_blocks_entries_and_resumes(desk, monkeypatch):
+    from unittest.mock import Mock
+
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    pause = eng.store.path.with_name("DEPLOY_PAUSE")
+    pause.touch()
+    withdraw = Mock(wraps=eng.withdraw_v_orders)
+    monkeypatch.setattr(eng, "withdraw_v_orders", withdraw)
+    monkeypatch.setattr(eng, "on_bar_close", lambda: eng.execute([quote(eng)]))
+    desk.now[0] += 60
+    eng.tick()
+    withdraw.assert_called_once_with("deploy_pause")
+    assert desk.ex.orders[cid]["status"] == "CANCELED"
+    assert not eng.st["intents"] and not eng.entries_allowed()
+    assert eng.meta["skip_log"][-1][2] == "deploy_pause"
+    assert not eng.enter(DOGE, D(".005"), eng.now_ms())
+    assert eng.meta["skip_log"][-1][2] == "deploy_pause"
+    desk.now[0] += 60
+    eng.tick()
+    assert not eng.st["intents"] and not eng.st["pos"]
+    pause.unlink()
+    desk.now[0] += 60
+    eng.tick()
+    assert desk.ex.orders[pending(eng)[1]]["status"] == "NEW"
+    assert [(r["text"], r["silent"]) for r in eng.tg.records if "배포 준비" in r["text"]] == [
+        ("⏸ 배포 준비 · 대기 지정가 잠시 내림", True), ("▶️ 배포 준비 해제", True)]
+
+
+def test_deploy_pause_protects_partial_fill_and_allows_exit(desk, tmp_path, monkeypatch):
+    pause = tmp_path / "custom-pause"
+    monkeypatch.setenv("LIVE_V6_PAUSE_FILE", str(pause))
+    eng = desk.start()
+    eng.execute([quote(eng)])
+    _, cid = pending(eng)
+    desk.ex.fill_limit(cid, 30)
+    pause.touch()
+    monkeypatch.setattr(eng, "on_bar_close", lambda: None)
+    eng.tick()
+    assert not eng.st["intents"] and desk.ex.orders[cid]["status"] == "CANCELED"
+    assert not eng.entries_allowed()
+    assert desk.backend.amt(DOGE) == 30
+    assert protections(desk)["STOP_MARKET"]["stop_price"] == D(".145")
+    assert protections(desk)["LIMIT"]["reduce_only"]
+    eng.execute([{"type": "exit", "sym": DOGE, "reason": "signal_exit"}])
+    assert desk.backend.amt(DOGE) == 0
+
+
+@pytest.mark.parametrize("maker", [True, False])
+def test_deploy_pause_during_prearm_cleans_up_without_sending(desk, monkeypatch, maker):
+    eng = desk.start()
+    prearm = eng._prearm
+
+    def pause_after_prearm(*args):
+        stop = prearm(*args)
+        eng.store.path.with_name("DEPLOY_PAUSE").touch()
+        return stop
+
+    monkeypatch.setattr(eng, "_prearm", pause_after_prearm)
+    if maker:
+        eng.execute([quote(eng)])
+    else:
+        eng.enter(DOGE, D(".005"), eng.now_ms())
+    assert eng.meta["skip_log"][-1][2] == "deploy_pause"
+    assert not eng.st["intents"] and not desk.ex.open_orders(DOGE)
+    assert not any(name in ("market", "limit_postonly") for name, _ in desk.fx.calls)
+
+
+def test_deploy_pause_notices_survive_restart(desk):
+    eng = desk.start()
+    pause = eng.store.path.with_name("DEPLOY_PAUSE")
+    pause.touch()
+    eng.tick()
+    restored = desk.start()
+    restored.tick()
+    pause.unlink()
+    restored.tick()
+    assert [text for bot in (eng, restored) for text in bot.tg.sent if "배포 준비" in text] == [
+        "⏸ 배포 준비 · 대기 지정가 잠시 내림", "▶️ 배포 준비 해제"]
