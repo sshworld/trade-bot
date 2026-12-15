@@ -268,17 +268,28 @@ class Sleeve:
         for lo, hi, step in spans:
             if lo >= hi:
                 continue
-            rows = self.market.qvol_rows(sym, step, lo, hi)
-            if len(rows) != (hi - lo) // step:
-                raise DataNotReady(f"{sym} V qvol incomplete range {lo}..{hi}")
-            for expected, (t, qv) in zip(range(lo, hi, step), rows):
-                if t != expected:
-                    raise DataNotReady(f"{sym} V qvol gap at {expected}")
+            rows = self._qvol_rows(sym, step, lo, hi)
+            for t, qv in rows:
                 if math.isfinite(qv):
                     total += qv
                     # Counting 60 per hour differs from the reference only for missing minutes within that hour.
                     count += step
         return total, count
+
+    def _qvol_rows(self, sym, step, lo, hi):
+        rows = self.market.qvol_rows(sym, step, lo, hi)
+        if len(rows) == (hi - lo) // step and [t for t, _ in rows] == list(range(lo, hi, step)):
+            return rows
+        # A short page is either a transient reply or minutes the exchange never published.
+        # The same timestamps twice in a row are taken as a real gap; the reference skips missing minutes too.
+        again = self.market.qvol_rows(sym, step, lo, hi)
+        times = [t for t, _ in again]
+        if times == list(range(lo, hi, step)):
+            return again
+        if (not again or times != [t for t, _ in rows] or times != sorted(set(times))
+                or any(not lo <= t < hi or (t - lo) % step for t in times)):
+            raise DataNotReady(f"{sym} V qvol incomplete range {lo}..{hi}")
+        return again
 
     def _qvol(self, sym, line):
         a, conf = line.anchor, line.confirmed

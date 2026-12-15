@@ -78,7 +78,7 @@ def test_gate_and_cache(rate):
     assert market.reads == 2
 
 
-@pytest.mark.parametrize("failure", ["timeout", "http", "empty", "short", "forming"])
+@pytest.mark.parametrize("failure", ["timeout", "http", "empty", "forming"])
 def test_unconfirmed_base_gap_retries_without_caching(failure):
     market = History(100.)
     read = market.qvol_rows
@@ -171,3 +171,23 @@ def test_long_hour_range_is_chunked_at_1000_hours():
     total, count = s._qvol_sum("BTCUSDT", 0, 2500 * 60)
     assert [c for c in calls if c[0] == 60] == [(60, 1000), (60, 1000), (60, 500)]
     assert count == 2500 * 60 and total == 2500
+
+
+def test_repeated_short_page_is_a_real_gap_and_skipped_like_the_reference():
+    market = History(100.)
+    read = market.qvol_rows
+    market.qvol_rows = lambda sym, interval, start, end: (lambda r: r[:1] + r[2:] if len(r) > 2 else r)(read(sym, interval, start, end))
+    assert V.Sleeve(market).signal(SYM, BASE+3) is not None
+
+
+def test_short_page_once_then_full_is_retried_within_the_call():
+    market = History(100.)
+    read = market.qvol_rows
+    seen = []
+    def flaky(sym, interval, start, end):
+        rows = read(sym, interval, start, end)
+        seen.append(1)
+        return rows[:1] + rows[2:] if len(seen) == 1 and len(rows) > 2 else rows
+    market.qvol_rows = flaky
+    full = V.Sleeve(History(100.)).signal(SYM, BASE+3)
+    assert V.Sleeve(market).signal(SYM, BASE+3) == full
