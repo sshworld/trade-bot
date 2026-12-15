@@ -21,6 +21,7 @@ DISPLAY_REASON_KO = {
     "stop_unconfirmed": "손절 주문 미확인", "retry": "청산 재시도",
 }
 SKIP_KO = {
+    "weak_leg_volume": "꺾임 구간 거래대금이 평소보다 약해 건너뜀",
     "postonly_rejected": "현재가에서 즉시 체결될 가격이라 대기 주문 불가",
     "percent_price": "거래소 허용 가격 범위 밖", "quote_withdrawn": "진입 신호 종료",
     "quote_changed": "지정가 조건 변경", "quote_expired": "지정가 유효시간 만료",

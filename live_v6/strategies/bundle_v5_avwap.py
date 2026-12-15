@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from sys import float_info
 
+import httpx
+
 from .base import DataNotReady
 
 
@@ -13,6 +15,7 @@ class FormingMinuteNotPublished(DataNotReady):
     """The exchange has not published the new minute's opening price yet: retry the whole minute, keep resting quotes."""
 from .bundle_v5_signals import DAY, true_range
 
+QVOL_MIN = 0.8952299698488486
 LIFE = 14 * DAY
 HOLD = 3 * DAY
 EXIT_POLICY = "v_exit_v1"
@@ -195,11 +198,13 @@ def candidate(sym, i, line, q, current, atr, tick):
 class Sleeve:
     """Closed-history adapter for the six bundle symbols. The driver snapshots states with its book."""
 
-    def __init__(self, market, states=None):
+    def __init__(self, market, states=None, *, qvol_min=QVOL_MIN):
         self.market = market
         self.states = states or {}
         self.daily = {}
         self.samples = {}
+        self.qvol_min = qvol_min
+        self.qvol_cache = {}
         self.last_close = {}  # display only: /signals uses the closed contract candle, without a REST read
 
     def _atrs(self, sym, day):
@@ -254,6 +259,45 @@ class Sleeve:
         if "sync" in st and (swing.confirmed is not None or b["t"] > st["sync"] + LIFE):
             st.pop("start", None)
             del st["sync"]
+
+    def _qvol_sum(self, sym, start, end, total=0.):
+        count = 0
+        expected = start
+        for b in self._minutes(sym, start, end):
+            # A short REST page can still have the correct tail. Only explicit gaps are safe to omit.
+            while expected < b["t"]:
+                gap = self.market.bar(sym, expected)
+                if not gap or gap.get("t") != expected or gap.get("ok", True) or gap.get("forming"):
+                    raise DataNotReady(f"{sym} V qvol gap at {expected}")
+                expected += 1
+            if b["t"] != expected or b.get("forming"):
+                raise DataNotReady(f"{sym} V qvol minute {expected}")
+            expected += 1
+            if b.get("ok", True):
+                qv = b.get("qv")
+                if qv is None:
+                    raise DataNotReady(f"{sym} V qvol missing at {b['t']}")
+                if math.isfinite(qv):
+                    total += qv
+                    count += 1
+        return total, count
+
+    def _qvol(self, sym, line):
+        a, conf = line.anchor, line.confirmed
+        cached = self.qvol_cache.get(sym)
+        if cached and cached[:2] == (a, conf):
+            return cached[2]
+        start = max(RESEARCH_START, a - 30 * DAY)
+        try:
+            base, n_base = self._qvol_sum(sym, start, a)
+            total, n_leg = self._qvol_sum(sym, a, conf + 1, base)
+        except httpx.RequestError as exc:
+            raise DataNotReady(f"{sym} V qvol through {conf}") from exc
+        leg_rate = (total - base) / max(n_leg, 1)
+        base_rate = base / n_base if n_base > 1000 else math.nan
+        ratio = leg_rate / base_rate if base_rate > 0 else math.nan
+        self.qvol_cache[sym] = a, conf, ratio
+        return ratio
 
     def _stop(self, sym, line, end, last_bar):
         # One distribution per symbol. A restart, rollback or new pivot rebuilds from closed bars.
@@ -320,6 +364,8 @@ class Sleeve:
         line = swing.line(i)
         if line is None or (filled is not None and line.confirmed <= filled):
             return None, ""
+        if self.qvol_min and self._qvol(sym, line) < self.qvol_min:
+            return None, "weak_leg_volume"
         atr = atrs.get(quote_day, 0.)
         opening = self.market.bar(sym, i, forming=True)
         if opening is None:

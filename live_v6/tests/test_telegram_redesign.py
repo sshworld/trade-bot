@@ -564,3 +564,10 @@ def test_close_hold_clock_and_cadence_survive_restart(desk):
     again = desk.backend.engine(clock=lambda: desk.now[0])
     again._hold_close(DOGE, again.st["pos"][DOGE], D(2), D(1), "stop_loss")
     assert not again.tg.sent
+
+
+def test_signals_explains_weak_leg_volume(desk):
+    eng = desk.start()
+    eng.bundle_decision("minute_complete", minute=eng.now_ms() // 60_000,
+                        checks=[dict(comp="V", sym=DOGE, why="weak_leg_volume")])
+    assert "꺾임 구간 거래대금이 평소보다 약해 건너뜀" in tgcmd.reply_for(eng, "/signals")
