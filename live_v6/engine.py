@@ -43,9 +43,8 @@ from .exchange import BinanceREST, ExchangeError, ExchangeUnavailable, OrderReje
 from .notify import Notifier
 from .rules import D, SymbolRules, stop_price
 from .sizing import TAKER_FEE, Sized, SizingParams, precheck_order, size_entry
-from .tgtext import REASON_KO
-from .tradelog import kst
-from .v_notice import VNotices
+from .tradelog import REASON_KO, kst
+from .v_notice import VNotices, defer_live_notices
 
 log = logging.getLogger("live_v6.engine")
 
@@ -230,8 +229,9 @@ class V6Engine:
         strategy.state = self.st["strategy"] or strategy.state
         self.strategy = strategy
         self.marks: dict = {}
-        self.report_marks = {}  # latest REST marks for display before the stream supplies a price
+        self.report_marks = {}  # sym -> (observation ms, price), from the stream or a REST snapshot
         self.v_notices = VNotices(self)
+        self._defer_notices = False
         self._stream_up: dict = {}
         self._breach_seen: dict = {}
         self._last_ok_reconcile = -1e18
@@ -304,24 +304,31 @@ class V6Engine:
 
     def save(self):
         self.store.save(self.st)
-        if self.v_notices.outbox:
-            self.v_notices.flush()
 
     def alert(self, title, detail="", event_ms=None):
         log.critical("🚨 %s | %s", title, detail)
-        self.tg.alert(title, detail, event_ms=event_ms, decision_ms=self.now_ms())
+        self.notify(f"🚨 {title}" + (f"\n{detail}" if detail else ""), kind="alert", event_ms=event_ms)
         self._day_count("incidents")
 
     def notify(self, text, kind=None, event_ms=None, silent: bool = False):
         """Every Telegram message goes through here (event time vs decision time → alerts log, §TA timeliness)."""
         try:
-            self.tg.send(text, kind=kind, event_ms=event_ms, decision_ms=self.now_ms(), silent=silent)
+            if self._defer_notices:
+                self.v_notices.enqueue(text, kind=kind, event_ms=event_ms, silent=silent)
+                return False
+            sent = self.tg.send(text, kind=kind, event_ms=event_ms, decision_ms=self.now_ms(), silent=silent)
+            if sent and kind == "start":
+                self.meta.pop("pending_sizing_from", None)
+            return sent
         except Exception as e:  # a sender exception can include the bot URL
             log.error("Telegram notification failed: %s", type(e).__name__)
+            return False
 
-    def x(self, name, *a, **kw):
+    def x(self, name, *a, report_only=False, **kw):
         """Exchange call with §8c L0 accounting: a transient error (timeout / 5xx / 429 / 418 / network) pauses NEW
         entries only — never closes anything; 3 successful calls clear it; alert only if it lasts > 60 s."""
+        if report_only and name == "account":
+            return self.ex.account()  # a display read does not advance or reset trading's API recovery streak
         if self.line is not None and a and name in ("stop", "take_profit", "market", "limit_gtc", "limit_postonly", "set_margin_type", "set_leverage"):
             sym = a[0]
             if sym in self._external_symbols or self.line.owns(sym):
@@ -345,6 +352,11 @@ class V6Engine:
             self.block(API_ERRORS, f"{name}: {str(e)[:80]}")
             raise
         self._ok_streak += 1
+        if name == "mark_prices":
+            received = self.now_ms()
+            times = getattr(self.ex, "mark_price_times", {}) or {}
+            for sym, price in r.items():
+                self._report_mark(sym, price, times.get(sym, received))
         if self.line is not None and name == "open_orders" and a[0] in self.st["pos"]:
             own = self._bundle_order_ids(a[0])
             if any(o["client_id"] not in own for o in r):
@@ -521,10 +533,10 @@ class V6Engine:
                                  income_cursor=self.now_ms(), income_seen=[], net_transfers="0")
             settings_diff = self.strategy.on_start(self)
             self.st["strategy"] = self.strategy.state
+            self.notify(tgtext.startup(self, settings_diff), kind="start")
             self.save()
             self.blocks.pop(STARTUP, None)
             self.started = True
-            self.notify(tgtext.startup(self, settings_diff))
         except ExchangeError as e:
             log.error("startup failed, entries stay blocked: %s", e)
 
@@ -610,6 +622,8 @@ class V6Engine:
             self.save()
 
     def _hold_order(self, it, why):
+        if it.get("v_quote"):
+            self.v_notices.order_status(it, None)
         self.block(UNKNOWN_ORDER, it["cid"], "주문 상태 확인 불가 — 신규 진입 중단")
         if it.get("bundle_cid") and it.get("hold_reason") != why:
             it["hold_reason"] = why
@@ -887,6 +901,7 @@ class V6Engine:
                 self.move_stop(sym, D(str(it["stop_px"])))
 
     # ───────────────────────── stream events ─────────────────────────
+    @defer_live_notices
     def on_event(self, ev):
         """Websocket event → fast safety reactions + strategy. REST stays the source of truth."""
         now = self.clock()
@@ -911,6 +926,7 @@ class V6Engine:
                 self._v_closed_bar(ev.sym, int(ev.bar["open_time"]) // 60_000, ev.bar["low"], ev.bar["high"])
             if isinstance(ev, Mark):
                 self.marks[ev.sym] = ev.price
+                self._report_mark(ev.sym, ev.price, ev.t)
                 self._track_mark(ev)
                 j = self.st["pos"].get(ev.sym)
                 sd_ = int(j.get("side", 1)) if j else 1
@@ -956,6 +972,7 @@ class V6Engine:
             if it and it.get("v_quote"):
                 pd = it["pending"]
                 if raw.get("c") == pd["ocid"]:
+                    self.v_notices.order_status(it, None)  # a new fill invalidates the previous working quantity
                     it.update(withdraw="first_fill", v_trade_seen=True)
                     self.save()
                     if self.ban_left():
@@ -1712,21 +1729,9 @@ class V6Engine:
             fm.append([self.now_ms(), sym])
             del fm[:-200]
             self.save()
-        # display only: ACTUAL risk = loss to the stop incl. fees/slippage (sizing.py loss model) ÷ wallet at entry.
-        # Any failure → the configured label + one warning; the display never stops or delays the trade flow.
-        try:
-            qf, pf, wf = D(j["qty"]), D(j["entry_px"]), D(j["wallet_at_entry"])
-            if not wf > 0:
-                raise ValueError(f"wallet_at_entry {wf}")
-            loss = side * (pf - D(j["stop_px"])) * qf + qf * pf * (2 * TAKER_FEE + D(self.cfg.sizing.entry_slippage)
-                                                             + D(self.cfg.sizing.stop_slippage))
-            act = f"{loss / wf * 100:.2f}"
-        except Exception as e:  # noqa: BLE001  display only: must never stop or delay the entry
-            act = f"{sz.risk_pct_used}"
-            log.warning("entry alert %s: actual risk display failed (%r) → configured %s%%", sym, e, act)
         if self.cfg.take_profit:
             self._place_tps(sym, j)
-        self.notify(tgtext.entry(self, sym, j, planned=sz.qty, risk_pct=act,
+        self.notify(tgtext.entry(self, sym, j, planned=sz.qty,
                                  floor=sz.loss_frac if sz.path == "qty_floor" else None),
                     kind="entry", event_ms=intent.get("model_id") or intent.get("T"))
         log.info("entered %s " + ("long" if side > 0 else "short") + " qty %s fill %s stop %s lev %sx risk %s USDT (%s%%)", sym, j["qty"], j["entry_px"], j["stop_px"],
@@ -2526,12 +2531,12 @@ class V6Engine:
             return True
         return False
 
-    def _postonly_abandon(self, sym, cid, intent, why, detail):
+    def _postonly_abandon(self, sym, cid, intent, why, detail, *, venue_expired=False):
         """Nothing filled: cancel the pre-arm (and any order of this entry still open), drop the intent."""
         if intent.get("v_quote"):
             # Called only before send, after a definitive refusal, or after authenticated terminal zero.
             # Keep the journal until the exact pre-arm is confirmed gone, including on static symbols.
-            self.v_notices.unfilled(intent, why)
+            self.v_notices.unfilled(intent, why, venue_expired=venue_expired)
             intent["v_cleanup"] = why
             self.save()
             try:
@@ -2680,6 +2685,7 @@ class V6Engine:
             pd["observed_qty"] = str(qty)
             self._consume_v_setup(it["sym"], it["v_quote"]["info"]["confirmed"])
             self.save()
+        self.v_notices.order_status(it, order["status"])
         return dict(order, executed_qty=qty)
 
     def _absent_v_order(self, cid, it):
@@ -2736,8 +2742,6 @@ class V6Engine:
                 self._cancel_entry(sym, it)
             return
         live = o["status"] not in TERMINAL_ORDER
-        if o["status"] == "NEW" and not o["executed_qty"] and not it.get("withdraw"):
-            self.v_notices.placed(it)
         if live:
             reason = it.get("withdraw")
             if o["executed_qty"]:
@@ -2776,6 +2780,8 @@ class V6Engine:
                     elif not self._v_prearmed(it, self.x("open_orders", sym)):
                         reason = "prearm_missing"
             if not reason:
+                if o["status"] == "NEW":
+                    self.v_notices.placed(it)
                 return
             it["withdraw"] = reason
             self.save()
@@ -2796,7 +2802,8 @@ class V6Engine:
 
         if not o["executed_qty"]:
             if not live:
-                self._postonly_abandon(sym, cid, it, it.get("withdraw", "postonly_unfilled"), it["pending"]["ocid"])
+                self._postonly_abandon(sym, cid, it, it.get("withdraw", "postonly_unfilled"), it["pending"]["ocid"],
+                                       venue_expired=o["status"] in ("EXPIRED", "EXPIRED_IN_MATCH"))
             elif it.get("v_stop_gone") and not it.get("v_mixed"):
                 pos = self.x("positions", (sym,))
                 if self._row_amt(pos, sym) == 0:
@@ -3058,7 +3065,7 @@ class V6Engine:
         done = max(D(pd.get("observed_qty", pd["filled"])), D(order.get("executed_qty") or 0))
         return max(D(0), D(original) - done) if original is not None else D(0)
 
-    def _sync_v_position(self, sym, j, row, history, orders, *, terminal, from_stream=False):
+    def _sync_v_position(self, sym, j, row, history, orders, *, terminal, from_stream=False, previous_qty=None):
         owned, exclusive, accounted = self._v_exposure(sym, j, row, history)
         if not accounted:
             # A stale position or incomplete history cannot prove that V's share disappeared.
@@ -3069,6 +3076,8 @@ class V6Engine:
         if not exclusive:
             self._v_mixed_alert(sym, j, row["amt"], owned)
             j["qty"] = str(owned)
+            if j.get("stop_confirmed_ms"):
+                self.v_notices.position_fill(sym, j, owned, history, previous_qty=previous_qty)
             safe = self._sync_v_shared_exits(sym, j, orders, owned, install=True,
                                              stream_row=row if from_stream else None)
             self.save()
@@ -3079,6 +3088,8 @@ class V6Engine:
         left = self._v_working_remainder(pending, orders) if not terminal and pending else D(0)
         if not owned:
             j["qty"] = "0"
+            if j.get("stop_confirmed_ms"):
+                self.v_notices.position_fill(sym, j, owned, history, previous_qty=previous_qty)
             if not terminal:
                 for o in orders:
                     if o["client_id"] == self._tp_cid(j, "t1"):
@@ -3093,7 +3104,7 @@ class V6Engine:
             j.pop("unprotected", None)
             if first_stop:
                 j["stop_confirmed_ms"] = self.now_ms()
-                self.notify(tgtext.fill(self, sym, j, owned), kind="entry", event_ms=j.get("entry_fill_ms"))
+            self.v_notices.position_fill(sym, j, owned, history, first=first_stop, previous_qty=previous_qty)
         else:
             j.setdefault("unprotected", self.clock())
         if j.get("closing"):
@@ -3146,12 +3157,14 @@ class V6Engine:
             self._protect_v_unindexed(sym, it, o["executed_qty"], terminal)
             return False
         it["v_fill_ms"] = history.first_ms
+        previous_qty = j.get("qty") if j else None
         j = self._record_postonly_fill(sym, it, dict(o, avg_price=history.average))
         row = self.x("positions", (sym,)).get(sym)
         if row is None or self._row_amt({sym: row}, sym) is None:
             self._hold_order(it, "v_position_unconfirmed")
             return False
-        protected = self._sync_v_position(sym, j, row, history, self.x("open_orders", sym), terminal=terminal)
+        protected = self._sync_v_position(sym, j, row, history, self.x("open_orders", sym), terminal=terminal,
+                                          previous_qty=previous_qty)
         if row["amt"] and not self.in_manual(sym) and hasattr(self.strategy, "on_v_fill"):
             self.strategy.on_v_fill(j, self)
             self.st["strategy"] = self.strategy.state
@@ -4092,11 +4105,10 @@ class V6Engine:
     def bundle_decision(self, stage, *, minute, cid=None, **fields):
         """An observation, joined by strategy decision minute and candidate ID even on late exchange replies."""
         if stage == "minute_complete":
-            self.v_notices.minute(minute, fields.get("checks", []))
-        elif stage == "book_skip" and fields.get("component") == "V":
-            self.v_notices.skipped(fields["sym"], fields["reason"], minute)
-        elif stage == "engine_skip" and (cid or "").startswith("V-"):
-            self.v_notices.skipped(fields["sym"], fields["reason"], minute)
+            self.v_notices.minute(minute, fields.get("checks", []), fields.get("enabled", ()))
+        elif (stage == "book_skip" and fields.get("component") == "V"
+              or stage == "engine_skip" and (cid or "").startswith("V-")):
+            self.v_notices.skipped(fields.get("sym"), fields.get("reason"), minute)
         self._emit("decisions", lambda: dict(stage=stage, minute=minute, observed_ms=self.now_ms(), cid=cid,
                                               code_commit=self.events.commit, **fields))
 
@@ -4750,7 +4762,12 @@ class V6Engine:
         self.meta.setdefault("trades", []).append(rec)
         del self.meta["trades"][:-1000]
         self.save()
-        self.notify(tgtext.close(self, j, rec, t_x), kind="exit", event_ms=t_x)
+        try:
+            account = self.x("account", report_only=True)
+        except Exception as e:
+            log.warning("Close notice account read failed: %s", type(e).__name__)
+            account = None
+        self.notify(tgtext.close(self, j, rec, t_x, account), kind="exit", event_ms=t_x)
         self._emit("trades", lambda: dict(self._trade_line(j, rec, entry_fills, exit_fills, t_x), outcome=rec["outcome"],
                                           **({"external": True, "external_qty": rec.get("external_qty")} if extra else {})))
         self.check_halts(daily=False)   # daily-loss check runs at the end of reconcile
@@ -4823,7 +4840,6 @@ class V6Engine:
             marks = self.x("mark_prices")
         except ExchangeError:
             marks = {}
-        self.report_marks = marks
         self.meta["wallet"] = str(acct["wallet"])
         self.meta["equity"] = str(acct.get("equity", acct["wallet"]))
         mismatch = []
@@ -4864,7 +4880,9 @@ class V6Engine:
                 legs = {identifiers[o["client_id"]]: {"qty": str(D(o.get("qty") or 0) - D(o.get("executed_qty") or 0))
                                                        if _v_exit(j) else str(o.get("qty") or 0),
                                                        "px": str(o["price"] if _v_exit(j) else o["stop_price"]),
-                                                       "client_id": o["client_id"]}
+                                                       "client_id": o["client_id"],
+                                                       **({"executed_qty": str(o.get("executed_qty") or 0)}
+                                                          if _v_exit(j) else {})}
                         for o in orders if o["client_id"] in identifiers
                         and self._is_own_reducing(o) and o["type"] == tp_type and o["side"] == self._cs(j)}
                 snap = {"cid": j["cid"], "time": self.now_ms(), "qty": str(abs(amt)),
@@ -5434,6 +5452,10 @@ class V6Engine:
                 self.notify(f"⚠️ 점검 필요: {len(nets)}건 PF {pf:.2f} < {self.cfg.pf_review} (자동 정지 아님)")
 
     # ───────────────────────── Telegram reports ─────────────────────────
+    def _report_mark(self, sym, price, ms):
+        if price is not None and isinstance(ms, int) and (sym not in self.report_marks or ms >= self.report_marks[sym][0]):
+            self.report_marks[sym] = (ms, price)
+
     def reports(self):
         self._daily_line()
         now = self.now_ms()
@@ -5468,6 +5490,14 @@ class V6Engine:
     def tick(self, force_reconcile=True):
         """Main-loop step: REST reconcile (safety net, every `reconcile_s`, or at once after a user-stream event),
         stream health, scheduled strategy decision."""
+        self._tick(force_reconcile)
+        try:
+            self.v_notices.flush()
+        except Exception as e:
+            log.error("Telegram notice delivery failed at end of tick: %s", type(e).__name__)
+
+    @defer_live_notices
+    def _tick(self, force_reconcile):
         if not self.started:
             self.startup()
             if not self.started:

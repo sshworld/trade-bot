@@ -45,7 +45,10 @@ def _protection(eng, s, j):
     for suffix, key, qty, label in (("t1", "tp1", "q1", "1차 익절"), ("t2", "tp2", "q2", "2차 익절")):
         order = obs["legs"].get(suffix)
         target = (j.get("tp") or {}).get(key)
-        planned = (D(j["tp"][qty]) - D(j.get("tp_revisions", {}).get(suffix, {}).get("filled") or 0)) if target else None
+        planned = None
+        if target:
+            prior = j.get("tp_revisions", {}).get(suffix, {}).get("filled") or 0
+            planned = D(j["tp"][qty]) - D(prior) - D((order or {}).get("executed_qty") or 0)
         if order:
             display = f"{label} {order['qty']} @ {order['px']}"
             if target and (D(order["qty"]) != planned or D(order["px"]) != D(target)):
@@ -74,7 +77,7 @@ def _protection(eng, s, j):
 @tg.safe_text("📟 상태 · 상세 정보 확인 지연")
 def status_text(eng):
     now = eng.now_ms()
-    report = tg.MoneyReport(eng.meta, tg.local_time(now).date())
+    report = tg.MoneyReport(eng.meta, tg.local_time(now).date(), eng)
     lines = [f"📟 상태 {tg.stamp(now)} KST", report.balance, report.periods(), report.change, tg.entry_state(eng)]
     positions = tg.open_positions(eng)
     count = eng._open_position_count()
@@ -116,7 +119,7 @@ def today_text(eng):
 
 
 def pnl_text(eng):
-    report = tg.MoneyReport(eng.meta, tg.local_time(eng.now_ms()).date())
+    report = tg.MoneyReport(eng.meta, tg.local_time(eng.now_ms()).date(), eng)
     lines = ["📊 기간별 거래 순손익 (KST)", report.balance, report.change,
              report.today.line("오늘", full=True), report.week.line("이번 주", full=True),
              report.month.line("이번 달", full=True), "최근 7일"]
@@ -127,11 +130,11 @@ def pnl_text(eng):
 
 
 def trades_text(eng):
-    recent = sorted(eng.meta.get("trades", []), key=lambda t: int(t["closed_ms"]), reverse=True)[:10]
-    lines = ["최근 청산 내역 (KST)", tg.balance_line(eng.meta)]
+    recent = sorted(eng.meta.get("trades", []), key=tg.exit_time_ms, reverse=True)[:10]
+    lines = ["최근 청산 내역 (KST)", tg.balance_line(eng.meta, eng)]
     if not recent:
         lines.append("청산 내역 없음")
-    lines.extend(f"{tg.stamp(t['closed_ms'])} {tg.trade_line(t)}" for t in recent)
+    lines.extend(f"{tg.stamp(tg.exit_time_ms(t))} {tg.trade_line(t)}" for t in recent)
     lines.append(tg.Period(recent).line("합계"))
     return "\n".join(lines)
 
@@ -139,6 +142,13 @@ def trades_text(eng):
 def _signal(eng, driver, sym):
     if driver is None or driver.v is None:
         return "데이터 대기"
+    current = eng.now_ms() // 60_000
+    note = eng.v_notices.signals.get(sym, {})
+    if note.get("minute") != current:
+        return "데이터 대기"
+    why = note.get("why")
+    if why in ("history_warmup", "atr_warmup", "bar_gap", "no_current_price", "data_not_ready", "no_filters"):
+        return "데이터 대기 · " + tg.skip_name(why)
     v = driver.v
     state = v.states.get(sym, {})
     swing = state.get("swing", {})
@@ -148,8 +158,8 @@ def _signal(eng, driver, sym):
     if conf is not None and (conf <= consumed or (minute is not None and minute > conf + LIFE)):
         text = "선 사용 완료"
         candle = v.last_close.get(sym)
-        if not candle or minute != candle[0] + 1 or trend not in (1, -1):
-            return text + " · 다음 꺾임 데이터 대기"
+        if not candle or minute != current or candle[0] != current - 1 or trend not in (1, -1):
+            return "데이터 대기"
         _, atrs = v.daily.get(sym, (None, {}))
         atr = atrs.get(minute - minute % DAY)
         pivot = swing.get("high" if trend > 0 else "low")
@@ -158,10 +168,7 @@ def _signal(eng, driver, sym):
         target = D(pivot["pivot"]) - trend * 2 * D(atr)
         remaining = max(0, -trend * tg.distance(target, candle[1]))
         return text + f" · 다음 꺾임 확정까지 약 {remaining:.1f}%"
-    note = eng.v_notices.signals.get(sym, {})
-    why = note.get("why")
-    if why in ("history_warmup", "atr_warmup", "bar_gap", "no_current_price", "data_not_ready", "no_filters"):
-        return "데이터 대기 · " + tg.skip_name(why)
+    why = note.get("skip") or why
     if why:
         why = "v_crossing" if why == "crossing" else why
         return f"신호 대기(걸 수 없음: {tg.skip_name(why, tg.side_name(note.get('side')))})"
@@ -185,8 +192,10 @@ def signals_text(eng):
         try:
             if sym in positions:
                 state = "보유 중"
+                if sym in limits:
+                    state += tg.limit_fill(limits[sym])
             elif sym in limits:
-                state = "대기 지정가 @ " + str(limits[sym]["pending"]["price"])
+                state = "대기 지정가 @ " + str(limits[sym]["pending"]["price"]) + tg.limit_fill(limits[sym])
             else:
                 state = "확인 실패" if failed else _signal(eng, driver, sym)
         except Exception:

@@ -76,7 +76,8 @@ def test_entry_and_exit_messages():
     assert eng.close(DOGE, "signal_exit")
     ex = next(m for m in tg.sent if m.startswith("🔵") or m.startswith("🔴"))
     trade = eng.meta["trades"][-1]
-    wallet = Decimal(eng.meta["wallet"])
+    wallet = eng.ex.wallet
+    assert wallet != Decimal(eng.meta["wallet"])
     for part in ("청산 DOGE 롱", "20봉 채널 청산", "보유", f"순손익 {Decimal(trade['net']):+.2f} USDT",
                  f"({Decimal(trade['R']):+.2f}R)", f"지갑 {wallet - Decimal(trade['net']):.2f} → {wallet:.2f}",
                  "수수료", "펀딩", "평가"):

@@ -252,7 +252,10 @@ class BinanceREST:
                  "close": float(r[4]), "close_time": int(r[6])} for r in rows]
 
     def mark_prices(self) -> dict[str, Decimal]:
-        return {d["symbol"]: Decimal(d["markPrice"]) for d in self._req("GET", "/fapi/v1/premiumIndex", signed=False)}
+        rows = self._req("GET", "/fapi/v1/premiumIndex", signed=False)
+        # Display can compare REST and stream observations on the exchange clock.
+        self.mark_price_times = {d["symbol"]: d["time"] for d in rows if isinstance(d.get("time"), int) and d["time"] > 0}
+        return {d["symbol"]: Decimal(d["markPrice"]) for d in rows}
 
     def mark_price(self, symbol) -> Decimal:
         """Mark price of ONE symbol (weight 1) — for the PERCENT_PRICE check right before an entry."""

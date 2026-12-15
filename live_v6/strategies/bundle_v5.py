@@ -1169,9 +1169,14 @@ class BundleV5(Strategy):
         if self.cfg.v_risk_pct and getattr(getattr(ctx, "cfg", None), "entry_mode", "market") != "market":
             raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
         d = self._driver(ctx)
-        diff = sizing_diff(d.sizing_was, d.sizing)
+        meta = getattr(ctx, "meta", {})
+        previous = meta.get("pending_sizing_from", d.sizing_was)
+        diff = sizing_diff(previous, d.sizing)
         if diff:
-            log.info("bundle sizing changed: %s -> %s", d.sizing_was, d.sizing)
+            meta["pending_sizing_from"] = previous   # retained across ordinary saves until ▶️ succeeds
+            log.info("bundle sizing changed: %s -> %s", previous, d.sizing)
+        else:
+            meta.pop("pending_sizing_from", None)
         self.state.setdefault("drv", {})["sizing"] = d.sizing
         d.sizing_was = d.sizing
         syms = [s["c"].sym for _, s in d.book.positions()]

@@ -3,6 +3,7 @@ from decimal import Decimal
 
 import pytest
 
+from live_v6.events import Mark
 from live_v6.exchange import BinanceREST, ExchangeError, ExchangeUnavailable
 from live_v6.tgcmd import status_text
 
@@ -276,7 +277,7 @@ def test_status_values_short_unrealized_pnl_in_its_closing_direction(offline):
     eng = _bundle_eng(offline, enable_short=True, **TP)
     eng.execute([_intent(eng, side=-1, stop="0.16")])
     j = eng.st["pos"][DOGE]
-    eng.marks[DOGE] = Decimal(j["entry_px"]) - Decimal("0.001")
+    eng.on_event(Mark(DOGE, Decimal(j["entry_px"]) - Decimal("0.001"), eng.now_ms()))
     message = status_text(eng)
     assert "DOGE 숏 100" in message and "미실현 +0.10 USDT" in message
 

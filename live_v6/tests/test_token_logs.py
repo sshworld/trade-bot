@@ -4,13 +4,14 @@ URL, and httpx puts the URL into exception messages (HTTPStatusError, ConnectErr
 every way, with all live_v6 loggers at DEBUG and httpx/httpcore at WARNING exactly as runner.run() sets them."""
 import inspect
 import logging
+import runpy
 import threading
 import time
 
 import httpx
 import pytest
 
-from live_v6 import runner, tgcmd
+from live_v6 import notify, runner, tgcmd
 from live_v6.notify import Notifier
 
 TOKEN = "123456789:AAFakeDummyTokenForLogRedactionTest_xyz"
@@ -92,7 +93,18 @@ def test_command_bot_failure_never_logs_token(logs, kind):
 def test_httpx_info_would_leak_so_the_guard_matters(caplog):
     """Sanity: without runner.run()'s WARNING level httpx's INFO line contains the token — the check above is real."""
     caplog.set_level(logging.INFO)
-    logging.getLogger("httpx").setLevel(logging.NOTSET)
-    httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"ok": True}))).post(
-        f"https://api.telegram.org/bot{TOKEN}/getMe")
+    with caplog.at_level(logging.NOTSET, logger="httpx"):
+        with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200))) as client:
+            client.post(f"https://api.telegram.org/bot{TOKEN}/getMe")
     assert TOKEN in caplog.text
+
+
+def test_standalone_notifier_hides_token_with_root_info_logging(caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    with caplog.at_level(logging.NOTSET, logger="httpx"), caplog.at_level(logging.NOTSET, logger="httpcore"):
+        standalone = runpy.run_path(notify.__file__)  # entry point without runner.setup_logging()
+        assert all(logging.getLogger(n).level == logging.WARNING for n in ("httpx", "httpcore"))
+        with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200))) as client:
+            monkeypatch.setattr(httpx, "post", client.post)
+            assert standalone["Notifier"](TOKEN, "local", mode="live").send("테스트")
+    _assert_clean(caplog)

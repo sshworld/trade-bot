@@ -10,17 +10,12 @@ from functools import wraps
 
 from .rules import D
 from .strategies.bundle_v5_avwap import EXIT_POLICY, HOLD
+from .tradelog import REASON_KO
 
 log = logging.getLogger("live_v6.tgtext")
 KST = timezone(timedelta(hours=9))
-REASON_KO = {
-    "stop_loss": "손절", "signal_exit": "M20 채널 청산", "model_sync": "모델 동기화 청산",
-    "stop_breach": "손절 미작동 정리", "sl_failed": "손절 등록 실패 정리",
-    "stop_lost_breach": "손절 주문 소실 후 손절가 돌파 정리", "emergency": "비상 전체 정리",
-    "dust_entry": "소액 부분 체결 정리", "time_exit": "24시간 보유 청산", "take_profit": "익절",
-    "be_stop": "1차 익절 후 본절", "be_stop_breach": "본절 손절가 돌파 정리",
-    "trail_stop": "추적 손절", "trail_stop_breach": "추적 손절가 돌파 정리",
-    "daily_loss_halt": "일일 손실 한도 전체 정리", "manual_close": "수동 개입 정리",
+DISPLAY_REASON_KO = {
+    **REASON_KO, "signal_exit": "20봉 채널 청산",
     "bundle_time": "보유 기한 만료", "bundle_stop": "손절", "bundle_take_profit": "익절",
     "bundle_period_end": "거래 기간 종료", "stop_rejected_after_fill": "체결 후 손절 주문 거절",
     "stop_unconfirmed": "손절 주문 미확인", "retry": "청산 재시도",
@@ -45,7 +40,7 @@ SKIP_KO = {
     "total_risk_cap": "계좌 위험 한도 도달", "liq_buffer": "강제청산 여유 부족",
     "cooldown": "재진입 대기 중", "conflict": "같은 종목 보유 중", "owner_halt": "진입 중단",
     "position_exists": "같은 종목 보유 중", "manual_mode": "수동 매매 중",
-    "postonly_unfilled": "미체결로 주문 종료",
+    "postonly_unfilled": "체결 없이 만료",
     "below_min_notional": "거래소 최소 주문금액 미달", "below_min_qty": "거래소 최소 주문 수량 미달",
     "qty_zero": "주문 가능한 수량 부족", "qty_step": "거래소 수량 단위 불일치", "max_qty": "거래소 주문 수량 한도 초과",
     "margin_cap": "증거금 한도 도달", "leverage": "레버리지 설정 확인 중", "stop_trigger": "현재가가 손절가에 도달",
@@ -114,9 +109,7 @@ def trade_side(t):
 
 def reason_name(reason):
     code = str(reason or "").partition(" ")[0]
-    if code == "signal_exit":
-        return "20봉 채널 청산"
-    return REASON_KO.get(code, "기타 청산")
+    return DISPLAY_REASON_KO.get(code, "기타 청산")
 
 
 def skip_name(reason, side=""):
@@ -126,13 +119,15 @@ def skip_name(reason, side=""):
     return SKIP_KO.get(reason, f"기타({reason})")
 
 
-def entry_state(eng):
+def entry_state(eng, *, starting=False):
     halted = eng.meta.get("halted")
     if halted:
         code = str(halted).partition(":")[0]
         return "매매 중단 · " + BLOCK_KO.get(code, "운영 중단")
     reasons = []
     for key in eng.blocks:
+        if starting and key == "startup":
+            continue
         code, _, sym = key.partition(":")
         label = BLOCK_KO.get(code, "안전 조건 확인 중")
         reasons.append(f"{coin(sym)} {label}" if sym else label)
@@ -140,15 +135,25 @@ def entry_state(eng):
         reasons.append(BLOCK_KO["peak_dd"])
     if reasons:
         return "진입 보류 · " + ", ".join(reasons)
-    return "진입 가능" if eng.entries_allowed() else "진입 보류"
+    return "진입 가능" if starting or eng.entries_allowed() else "진입 보류"
 
 
-def balance_line(meta):
+def balance_line(meta, eng=None):
     wallet, equity = meta.get("wallet"), meta.get("equity")
     if wallet is None:
         eq = "확인 중" if equity is None else f"{D(equity):.2f} USDT"
         return f"평가 {eq} (지갑 확인 중)"
     w = D(wallet)
+    if eng is not None and (equity is None or D(equity) == w):
+        positions = [(s, j.get("entry_px"), j.get("qty"), int(j.get("side", 1))) for s, j in open_positions(eng).items()]
+        positions.extend((s, j.get("entry_px"), j.get("amt"), 1) for s, j in eng.st.get("unknown", {}).items())
+        if positions:
+            equity = w
+            for sym, entry, qty, side in positions:
+                mark = current_price(eng, sym)
+                if mark is None or not entry or D(entry) <= 0 or qty is None:
+                    return f"평가 확인 불가 (지갑 {w:.2f} USDT · 미실현 확인 불가)"
+                equity += (D(mark) - D(entry)) * D(qty) * side
     if equity is None:
         return f"평가 {w:.2f} USDT (지갑 {w:.2f})"
     e = D(equity)
@@ -175,18 +180,23 @@ class Period:
         return f"{name} {self.net:+.2f} USDT ({details})"
 
 
+def exit_time_ms(trade):
+    times = (int(leg["time"]) for leg in trade.get("exit_legs") or () if leg.get("time"))
+    return max(times, default=0) or int(trade["closed_ms"])
+
+
 class MoneyReport:
     """Anchor every period to the selected KST day, including a settlement sent after midnight."""
-    def __init__(self, meta, day: date):
+    def __init__(self, meta, day: date, eng=None):
         self.day = day
-        self.balance = balance_line(meta)
+        self.balance = balance_line(meta, eng)
         wallet, start = meta.get("wallet"), meta.get("day_start_wallet")
         known = wallet is not None and start is not None and meta.get("settled_day", day.isoformat()) == day.isoformat()
         change = f"{D(wallet) - D(start):+.2f} USDT" if known else "확인 중"
         self.change = f"지갑 변화 {change} (00시 이후, 수수료·펀딩 포함)"
         self.by_day = defaultdict(list)
         for t in meta.get("trades", []):
-            d = local_time(t["closed_ms"]).date()
+            d = local_time(exit_time_ms(t)).date()
             if d <= day:
                 self.by_day[d].append(t)
         self.today = Period(self.by_day.get(day, []))
@@ -232,12 +242,30 @@ def open_positions(eng):
 
 
 def resting(eng):
-    return {it["sym"]: it for it in eng.st.get("intents", {}).values()
-            if it.get("v_quote") and (it.get("pending") or {}).get("order_id") and not it.get("v_cleanup")}
+    limits = {}
+    observations = getattr(getattr(eng, "v_notices", None), "orders", {})
+    for it in eng.st.get("intents", {}).values():
+        pd = it.get("pending") or {}
+        if not it.get("v_quote") or not pd.get("order_id") or it.get("v_cleanup"):
+            continue
+        observation = observations.get(it["sym"])
+        if observation and observation[0] == it.get("cid"):
+            if observation[1] not in ("NEW", "PARTIALLY_FILLED"):
+                continue
+        elif it.get("hold_reason") or pd.get("qty_unknown"):
+            continue
+        filled = D(pd.get("filled") or 0)
+        observed = D(pd.get("observed_qty") or 0)
+        total = D(pd.get("orig_qty") or it["qty"])
+        if max(observed, filled) >= total or observed > filled or (it.get("v_trade_seen") and not filled):
+            continue
+        limits[it["sym"]] = it
+    return limits
 
 
 def current_price(eng, sym):
-    return eng.marks.get(sym, getattr(eng, "report_marks", {}).get(sym))
+    latest = getattr(eng, "report_marks", {}).get(sym)
+    return latest[1] if latest is not None else eng.marks.get(sym)
 
 
 def position_line(eng, sym, j, *, detailed=False):
@@ -265,11 +293,17 @@ def position_line(eng, sym, j, *, detailed=False):
     return line
 
 
+def limit_fill(it):
+    pd = it["pending"]
+    filled = D(pd.get("filled") or 0)
+    return f" · 부분 체결 {filled}/{pd.get('orig_qty') or it['qty']}" if filled else ""
+
+
 def limit_line(it, *, detailed=False):
     q = it["v_quote"]
     name = f"{coin(it['sym'])} {side_name(it['side'])}"
     qty = " " + str(it["qty"]) if detailed else ""
-    line = f"{name}{qty} @ {it['pending']['price']}"
+    line = f"{name}{qty} @ {it['pending']['price']}" + limit_fill(it)
     if detailed:
         line += f" · 손절 {q['sl']} · 익절 {q['tp']}"
     return line + (" · 철회 확인 중" if it.get("withdraw") else "")
@@ -294,7 +328,7 @@ def operational_lines(eng):
 @safe_text("💓 봇 작동 중 · 상세 상태 확인 지연")
 def heartbeat(eng):
     now = eng.now_ms()
-    report = MoneyReport(eng.meta, local_time(now).date())
+    report = MoneyReport(eng.meta, local_time(now).date(), eng)
     period = duration(eng.cfg.heartbeat_s * 1000)
     lines = [f"💓 {period} 상태 · {stamp(now)} KST", report.balance, report.periods(), report.change]
     pos = open_positions(eng)
@@ -347,7 +381,7 @@ def skipped_lines(meta, day):
 
 @safe_text("📊 일일 결산 · 상세 집계 확인 지연")
 def daily(eng, day):
-    report = MoneyReport(eng.meta, date.fromisoformat(day))
+    report = MoneyReport(eng.meta, date.fromisoformat(day), eng)
     p = report.today
     lines = [f"📊 일일 결산 {report.day:%m-%d} (KST)", report.balance, report.change,
              f"청산 {len(p.trades)}건 · 이익 {p.wins} / 손실 {p.losses} · 거래 순손익 {p.net:+.2f} USDT"]
@@ -368,20 +402,22 @@ def daily(eng, day):
 
 
 @safe_text("🟢 진입 체결 · 상세 정보 확인 지연")
-def fill(eng, sym, j, owned):
+def fill(eng, sym, j, owned, *, additional=False):
     entry, stop, tp = j["entry_px"], j["stop_px"], j["h_exit"]["tp_px"]
     risk = abs(D(entry) - D(stop)) * D(owned)
     gain = (D(tp) - D(entry)) * int(j["side"]) * D(owned)
     wallet = D(j.get("wallet_at_entry") or eng.meta.get("wallet") or 0)
     risk_label = f"지갑의 {100 * risk / wallet:.1f}%" if wallet > 0 else "비율 확인 중"
-    return "\n".join([f"🟢 진입 {coin(sym)} {side_name(j['side'])} · {owned} @ {entry} (V 지정가)",
+    title = "추가 체결" if additional else "진입"
+    position = f"총 {owned} @ 평균 {entry}" if additional else f"{owned} @ {entry}"
+    return "\n".join([f"🟢 {title} {coin(sym)} {side_name(j['side'])} · {position} (V 지정가)",
                       f"손절 {stop} ({distance(stop, entry):+.1f}%, {-risk:+.2f} USDT = 1.00R)",
                       f"익절 {tp} ({distance(tp, entry):+.1f}%, {gain:+.2f} USDT = {gain / risk:.2f}R)",
-                      f"위험 {risk_label} · 보유 기한 {stamp(deadline(j, eng.cfg))} KST", balance_line(eng.meta)])
+                      f"위험 {risk_label} · 보유 기한 {stamp(deadline(j, eng.cfg))} KST", balance_line(eng.meta, eng)])
 
 
 @safe_text("🟢 진입 체결 · 상세 정보 확인 지연")
-def entry(eng, sym, j, *, planned=None, risk_pct=None, floor=None):
+def entry(eng, sym, j, *, planned=None, floor=None):
     side, qty, px, stop = side_name(j.get("side", 1)), j["qty"], j["entry_px"], j["stop_px"]
     limit = " (지정가)" if j.get("entry_mode") == "postonly" else ""
     head = f"🟢 진입 {coin(sym)} {side} · {qty} @ {px}{limit}"
@@ -397,15 +433,21 @@ def entry(eng, sym, j, *, planned=None, risk_pct=None, floor=None):
         elif D(tp.get("q2") or 0) > 0:
             targets += " · 잔량 추적 손절"
         lines.append(targets)
-    pct = f" (지갑의 {risk_pct}%)" if risk_pct is not None else ""
-    lines.append(f"손절 위험 {D(j['risk_usdt']):.2f} USDT{pct}")
+    loss = eng._loss_to_stop(D(qty), D(px), D(stop), int(j.get("side", 1)))
+    wallet = D(j.get("wallet_at_entry") or 0)
+    if wallet > 0:
+        pct = f"지갑의 {100 * loss / wallet:.2f}%"
+    else:
+        pct = "지갑 비율 확인 불가"
+        log.warning("entry alert %s: actual risk percentage unavailable (wallet at entry missing or zero)", sym)
+    lines.append(f"손절·비용 포함 위험 {loss:.2f} USDT ({pct})")
     if floor is not None:
-        lines.append(f"최소 주문 수량 적용 · 손절·비용 포함 위험 {floor:.2%}")
-    return "\n".join([*lines, balance_line(eng.meta)])
+        lines.append(f"최소 주문 수량 적용 · 주문 시 예상 위험 {floor:.2%}")
+    return "\n".join([*lines, balance_line(eng.meta, eng)])
 
 
 @safe_text("청산 체결 · 상세 손익 확인 지연")
-def close(eng, j, t, filled_ms):
+def close(eng, j, t, filled_ms, account):
     net, funding = D(t["net"]), D(t["funding"])
     icon = "🔴" if net < 0 else "🔵"
     elapsed = duration(filled_ms - (j.get("entry_fill_ms") or t["opened_ms"]))
@@ -413,18 +455,19 @@ def close(eng, j, t, filled_ms):
     fund = "펀딩 수령" if funding > 0 else "펀딩"
     lines = [f"{icon} 청산 {coin(t['sym'])} {side_name(j.get('side', 1))} · {reason_name(t['reason'])} · {elapsed} 보유",
              f"순손익 {net:+.2f} USDT{r} · 비용: 수수료 {abs(D(t['fees'])):.2f} USDT · {fund} {abs(funding):.2f} USDT"]
-    wallet = eng.meta.get("wallet")
+    wallet = (account or {}).get("wallet")
     if wallet is not None:
         w = D(wallet)
         lines.append(f"지갑 {w - net:.2f} → {w:.2f} USDT")
-    return "\n".join([*lines, balance_line(eng.meta)])
+        lines.append(balance_line(account, eng))
+    return "\n".join(lines)
 
 
 @safe_text("▶️ 봇 시작 · 상세 상태 확인 지연")
 def startup(eng, diff):
     network = "메인넷" if eng.tg.live else "테스트넷"
     text = (f"▶️ 봇 시작 · {network} · 포지션 {eng._open_position_count()}개 · 대기 지정가 {len(resting(eng))}개"
-            f" · {entry_state(eng)}")
+            f" · {entry_state(eng, starting=True)}")
     return "\n".join([text, *operational_lines(eng), *([f"설정 변경: {diff}"] if diff else [])])
 
 

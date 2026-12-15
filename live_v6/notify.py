@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 
 import httpx
 
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("live_v6.notify")
 ENV_TOKEN, ENV_CHAT = "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"
 LIVE = "live"
