@@ -60,7 +60,7 @@ def test_flush_exception_is_isolated_after_last_guard_and_deadman(desk, monkeypa
     monkeypatch.setattr(eng.v_notices, "flush", broken_flush)
     eng.tick()
     assert events == ["reports", "decision", "guard", "deadman", "flush"]
-    assert "delivery failed at end of tick" in caplog.text
+    assert "delivery failed after tick" in caplog.text
 
 
 def test_placement_has_no_save_or_send_and_stopless_ack_is_cancelled(desk, monkeypatch):
@@ -177,3 +177,9 @@ def test_sparse_skip_observations_leave_current_driver_decision_intact(desk):
         eng.bundle_decision("engine_skip", minute=BASE, cid="V-test", **fields)
         eng.bundle_decision("book_skip", minute=BASE, component="V", **fields)
     assert eng.v_notices.signals[DOGE]["why"] == "crossing" and "skip" not in eng.v_notices.signals[DOGE]
+
+
+def test_deploy_import_check_sees_bar_close_in_tick():
+    import inspect
+    from live_v6 import engine as e
+    assert 'self.on_bar_close()' in inspect.getsource(e.V6Engine.tick)   # ci_deploy.sh refuses the deploy otherwise
