@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from ..tgtext import balance_line, sizing_diff
 from .base import DataNotReady, Strategy
 from . import bundle_v5_signals as SG
 from . import bundle_v5_avwap as V
@@ -304,7 +305,7 @@ class BundleDriver:
             self.sizing += (f" · B 저점이탈 숏 {self.cfg.b_risk_pct:g}% 명목≤{self.cfg.b_notional_cap:g}배(종목별)"
                             f" 청산 {self.cfg.b_exit_policy}")
         if self.v is not None:
-            self.sizing += f" · V 평균 단가선 {self.cfg.v_risk_pct:g}% 청산 {self.cfg.v_exit_policy}"
+            self.sizing += f" · V 위험 {self.cfg.v_risk_pct:g}% 청산 {self.cfg.v_exit_policy}"
             if self.cfg.v_floor_pct:
                 self.sizing += f" 최소주문 올림≤{self.cfg.v_floor_pct:g}%"
         self.sizing_was = st.get("sizing")             # None: a state from before this field
@@ -545,10 +546,13 @@ class BundleDriver:
             v_signals = []
             for sym in SG.S:
                 before = copy.deepcopy(self.v.states.get(sym))
+                crossing = {}
                 try:
                     sig, why = self.v.signal(sym, i, getattr(self.book, "v_filled", {}).get(sym))
                     opening = self.v.market.bar(sym, i, forming=True) if sig else None
                     if sig and sig["sd"] * (opening["o"] - sig["e"]) <= 0:
+                        crossing = dict(confirmed=(sig.get("info") or {}).get("confirmed"),
+                                        side=sig["sd"], entry=sig["e"], current=opening["o"])
                         sig, why = None, "crossing"   # a GTX there would take liquidity: no quote, no margin held
                 except V.FormingMinuteNotPublished:
                     if getattr(self, "retry_minute", lambda: False)():
@@ -569,7 +573,7 @@ class BundleDriver:
                     self.v.samples.pop(sym, None)
                     sig, why = None, "data_not_ready"
                 if sig or why:
-                    self._note(i, "V", sym, sig, why, sig["info"] if sig else {})
+                    self._note(i, "V", sym, sig, why, sig["info"] if sig else crossing)
                 if sig:
                     v_signals.append(sig)
             raw.extend(sorted(v_signals, key=lambda x: (x["info"]["confirmed"], x["sym"])))
@@ -1041,9 +1045,15 @@ class PaperPort:
         if self.entry_mode == "postonly_timeout":
             po = (f" · 지정가 {self.day['po_filled']}/{self.day['po_filled'] + self.day['po_missed']} 체결"
                   f" (놓친 신호 사후 {self.day['po_missed_pnl']:+.2f})")
-        self.send(f"📊 [모의] 일일 요약 {kst(i - 1440)[:10]} · 평가자산 {eq:.2f} ({ret:+.2f}%) · 시작 대비 "
-                  f"{rec['since_start_pct']:+.2f}% · 진입 {self.day['entries']} · 청산 {self.day['exits']} · "
-                  f"보유 {', '.join(pos) or '없음'}{po}", "daily")
+        try:
+            balance = balance_line({"equity": eq, "wallet": bk.wallet})
+            held = ", ".join(s["c"].sym.removesuffix("USDT") for _, s in bk.positions()) or "없음"
+            text = (f"📊 [모의] 일일 요약 {kst(i - 1440)[:10]} · {balance} · 일간 수익률 {ret:+.2f}% · "
+                    f"진입 {self.day['entries']}건 · 청산 {self.day['exits']}건 · 보유 {held}{po}")
+        except Exception:
+            log.exception("paper daily notification formatting failed")
+            text = "📊 [모의] 일일 요약 · 상세 집계 확인 지연"
+        self.send(text, "daily")
         self._prev_base = eq
         self.day = self._zero()
 
@@ -1071,6 +1081,9 @@ class EnginePort:
                 schedule = "exhausted"
             checks = [{k: n[k] for k in ("comp", "sym", "signal", "why", "event_id", "code", "cid", "side")
                        if k in n} for n in drv.notes]
+            for check, note in zip(checks, drv.notes):
+                if check["comp"] == "V":
+                    check.update({k: note[k] for k in ("confirmed", "entry", "current") if k in note})
             polled = getattr(drv.m, "ann_at", None)
             d_poll = ("unknown" if not polled else
                       "failed" if getattr(drv.m, "ann_fail", 0) else
@@ -1156,15 +1169,20 @@ class BundleV5(Strategy):
         if self.cfg.v_risk_pct and getattr(getattr(ctx, "cfg", None), "entry_mode", "market") != "market":
             raise ValueError("V > 0 needs LIVE_V6_ENTRY_MODE=market")
         d = self._driver(ctx)
-        if d.sizing_was is not None and d.sizing_was != d.sizing and hasattr(ctx, "notify"):
-            try:
-                ctx.notify(f"⚙️ [쌍끌이] 사이징 설정이 지난 실행과 다릅니다\n이전: {d.sizing_was}\n지금: {d.sizing}\n"
-                           "의도한 변경이 아니면 서비스 환경변수를 확인하세요.", kind="review")
-            except Exception:  # noqa: BLE001
-                log.exception("sizing change notice")
+        meta = getattr(ctx, "meta", {})
+        previous = meta.get("pending_sizing_from", d.sizing_was)
+        diff = sizing_diff(previous, d.sizing)
+        if diff:
+            meta["pending_sizing_from"] = previous   # retained across ordinary saves until ▶️ succeeds
+            log.info("bundle sizing changed: %s -> %s", previous, d.sizing)
+        else:
+            meta.pop("pending_sizing_from", None)
+        self.state.setdefault("drv", {})["sizing"] = d.sizing
+        d.sizing_was = d.sizing
         syms = [s["c"].sym for _, s in d.book.positions()]
         if syms and hasattr(ctx, "track_symbols"):
             ctx.track_symbols(syms)
+        return diff
 
     @staticmethod
     def _sync_h_quantity(book, ctx):

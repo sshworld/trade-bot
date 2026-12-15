@@ -52,7 +52,8 @@ def test_engine_records_min_order_risk_over_cap_in_skip_log_and_daily_summary(of
     assert last[1] == DOGE and last[2] == "min_order_risk_over_cap" and "q0=0" in last[3], last
     from datetime import datetime
     d = datetime.fromtimestamp(day / 1000, KST).strftime("%Y-%m-%d")
-    assert "min_order_risk_over_cap 1" in eng.daily_summary(d) and "min_notional" not in eng.daily_summary(d)
+    assert "최소 주문 수량의 위험 한도 초과" in eng.daily_summary(d) and "1회" in eng.daily_summary(d)
+    assert "거래소 최소 주문금액 미달" not in eng.daily_summary(d)
 
 
 def _info_btc():

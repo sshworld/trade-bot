@@ -200,6 +200,7 @@ class Sleeve:
         self.states = states or {}
         self.daily = {}
         self.samples = {}
+        self.last_close = {}  # display only: /signals uses the closed contract candle, without a REST read
 
     def _atrs(self, sym, day):
         cached = self.daily.get(sym)
@@ -315,6 +316,7 @@ class Sleeve:
         if st["next"] == t:
             self._advance(st, swing, b, atrs[day])
             st.update(swing=swing.state(), next=i)
+        self.last_close[sym] = (t, b["c"])
         line = swing.line(i)
         if line is None or (filled is not None and line.confirmed <= filled):
             return None, ""

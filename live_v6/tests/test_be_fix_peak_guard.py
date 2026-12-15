@@ -92,8 +92,8 @@ def test_sol_1103_tp2_leg_missing_from_user_trades_taken_from_stream(offline, tm
     assert [(x["price"], x["qty"]) for x in rec["exit_legs"]] == [("93.21", "1.69"), ("92.14", "1.7")]
     assert rec["R"] == "1.415" and not rec.get("fills_incomplete")
     msg = sent[-1].splitlines()
-    assert "익절" in msg[0] and "전체 순손익 +5.1792 USDT" in msg[1] and "1.415R" in msg[1]
-    assert any(m.startswith("• TP1 1.69@93.21") for m in msg[2:]) and any(m.startswith("• TP2 1.7@92.14") for m in msg[2:])
+    assert "익절" in msg[0] and "순손익 +5.18 USDT" in msg[1] and "+1.42R" in msg[1]
+    assert "수수료 0.32 USDT" in msg[1] and "펀딩 수령 0.02 USDT" in msg[1]
 
 
 def test_sol_1102_be_leg_reason_be_stop_and_whole_trade_first(offline, tmp_path):
@@ -114,9 +114,9 @@ def test_sol_1102_be_leg_reason_be_stop_and_whole_trade_first(offline, tmp_path)
     msg = sent[-1].splitlines()
     assert msg[0].startswith("🔵") and "1차 익절 후 본절" in msg[0] and "손절" not in msg[0]
     assert rec["outcome"] == "1차 익절 후 본절" and line["outcome"] == "1차 익절 후 본절"
-    assert "전체 순손익 +1.4595 USDT" in msg[1] and "0.421R" in msg[1]
-    assert any(m.startswith("• TP1 1.66@93.84 손익 +1.7098") for m in msg)
-    assert any(m.startswith("• 본절 1.67@94.85 손익 +0.0334") for m in msg)
+    assert "순손익 +1.46 USDT" in msg[1] and "+0.42R" in msg[1]
+    assert [(x["qty"], x["price"]) for x in rec["exit_legs"]] == [("1.66", "93.84"), ("1.67", "94.85")]
+    assert "수수료 0.32 USDT" in msg[1] and "펀딩 수령 0.03 USDT" in msg[1]
 
 
 def test_be_leg_without_stream_cid_still_be_stop(offline, tmp_path):
@@ -131,7 +131,7 @@ def test_be_leg_without_stream_cid_still_be_stop(offline, tmp_path):
     assert rec["reason"] == "be_stop" and rec["outcome"] == "1차 익절 후 본절" and "1차 익절 후 본절" in sent[-1].splitlines()[0]
 
 
-def test_record_still_short_is_not_closed(offline, tmp_path):
+def test_record_still_short_is_not_closed(offline, tmp_path, monkeypatch):
     # only the TP1 leg is back: the trade stays open (no closed row, no trades jsonl) and one warning is sent
     t0, cid = 1793633163679, "v6SOL1793633163"
     j = _journal(cid, -1, "1.70", "94.2900", "94.19", "95.37", "1.69", t0, entry_qty="3.39")
@@ -144,6 +144,10 @@ def test_record_still_short_is_not_closed(offline, tmp_path):
     eng.st["pos"][SOL] = j
     eng.record_close(SOL, "stop_loss")
     assert SOL in eng.st["pos"] and not eng.meta.get("trades")
+    assert not any("청산 기록 보류" in m for m in eng.tg.sent)
+    first_hold = j["close_hold_since_ms"]
+    monkeypatch.setattr(eng, "now_ms", lambda: first_hold + 60_000)
+    eng.record_close(SOL, "stop_loss")
     assert any("청산 기록 보류" in m for m in eng.tg.sent)
     assert not (tmp_path / "t_trades.jsonl").exists()
 
@@ -246,7 +250,8 @@ def test_peak_dd_blocks_new_entries_only_one_alert_orders_untouched_survives_res
     assert eng2.meta.get("peak_dd") and D(eng2.meta["peak_equity"]) == pk
     eng2.reconcile()
     assert not eng2._enter(SOL, D(offline.inner.price[SOL]) * D("0.008"), unique_T())
-    assert sum("고점 대비" in m for m in eng2.tg.sent) == 0
+    assert not any(m.startswith("🚨") and "고점 대비" in m for m in eng2.tg.sent)
+    assert any(m.startswith("▶️") and "진입 보류 · 고점 대비 손실 한도 도달" in m for m in eng2.tg.sent)
 
 
 def _halted_engine(offline, tmp_path):

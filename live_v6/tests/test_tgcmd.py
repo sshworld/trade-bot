@@ -47,7 +47,7 @@ def upd(i, chat, text, user="ssh"):
     return {"update_id": i, "message": {"date": 1, "text": text, "chat": {"id": chat}, "from": {"id": chat, "username": user}}}
 
 
-def test_only_owner_answered_and_everything_logged(offline, tmp_path):
+def test_only_owner_answered_and_everything_logged(offline, tmp_path, caplog):
     eng = ready(offline)
     opened(offline, eng)
     eng.marks[DOGE] = Decimal("0.151")
@@ -62,19 +62,21 @@ def test_only_owner_answered_and_everything_logged(offline, tmp_path):
     assert all(c == OWNER for c, _ in replies)
     st, today, more = (t for _, t in replies)
     j = eng.st["pos"][DOGE]
-    assert "📟 상태" in st and f"{j['entry_px']}" in st and f"손절 {j['stop_px']}" in st and "오늘(KST) 실현" in st
-    assert "잔고" in st and ("진입 가능" in st or "진입 보류" in st)
+    assert "📟 상태" in st and f"{j['entry_px']}" in st and f"손절 {j['stop_px']}" in st and "오늘 +0.00 USDT (0건)" in st
+    assert "지갑" in st and "평가" in st and ("진입 가능" in st or "진입 보류" in st)
     assert today.startswith("📊 오늘 결산") and "보유:" in today
     assert "/status" in more and "/halt" not in more and "/resume" not in more
     log = [json.loads(x) for x in (tmp_path / "cmd.jsonl").read_text().splitlines()]
-    assert [(r["chat_id"], r["text"], r["accepted"]) for r in log] == [
-        (OWNER, "/status", True), (999, "/status", False), (OWNER, "/today", True), (OWNER, "/more", True)]
+    assert [(r["text"], r["accepted"]) for r in log] == [
+        ("/status", True), ("/status", False), ("/today", True), ("/more", True)]
+    assert all("chat_id" not in r and "from_id" not in r for r in log)
+    assert str(OWNER) not in caplog.text and str(OWNER) not in (tmp_path / "cmd.jsonl").read_text()
     assert log[1]["username"] == "stranger" and all(r["ts"] for r in log)
     assert len(offline.fx.calls) == n_ex                    # replies never touch the exchange
 
 
 def test_no_trading_commands():
-    assert set(tgcmd.COMMANDS) == {"/status", "/today", "/more"}
+    assert set(tgcmd.COMMANDS) == {"/status", "/today", "/pnl", "/trades", "/signals", "/help"}
     src = open(tgcmd.__file__).read()
     assert "halt(" not in src and "resume(" not in src and ".close(" not in src and ".enter(" not in src
 
@@ -82,7 +84,7 @@ def test_no_trading_commands():
 def test_reply_never_calls_the_exchange(offline):
     eng = ready(offline)
     n = len(offline.fx.calls)
-    for c in ("/status", "/today", "/more", "/chart", "/x@bot"):
+    for c in (*tgcmd.COMMANDS, "/more", "/chart", "/x@bot"):
         assert tgcmd.reply_for(eng, c)
     assert len(offline.fx.calls) == n                       # in-memory only: no REST from the engine thread
 

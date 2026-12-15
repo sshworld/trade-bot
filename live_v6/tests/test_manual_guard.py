@@ -225,7 +225,7 @@ def test_manual_lock_survives_restart(offline):
     assert not [m for m in eng2.tg.sent if "기록 없는 포지션" in m]
     assert eng2.enter(DOGE, D("0.001"), eng2.now_ms()) is False
     assert count(eng2, DETECT) == 0 and count(eng2, LOCK) == 0  # no re-alert after the restart
-    assert "수동 모드 DOGEUSDT" in [m for m in eng2.tg.sent if m.startswith("▶️")][-1]
+    assert "수동 모드: DOGE" in [m for m in eng2.tg.sent if m.startswith("▶️")][-1]
 
 
 # ───────────── 4. backoff on a persistent hold ─────────────

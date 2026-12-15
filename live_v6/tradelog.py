@@ -18,6 +18,16 @@ from pathlib import Path
 KINDS = ("trades", "skips", "daily", "decisions", "protection")
 KST = timezone(timedelta(hours=9))
 SCHEMA = 1
+# Historical outcome values shared by the journal and the append-only trade log.
+REASON_KO = {
+    "stop_loss": "손절", "signal_exit": "M20 채널 청산", "model_sync": "모델 동기화 청산",
+    "stop_breach": "손절 미작동 정리", "sl_failed": "손절 등록 실패 정리",
+    "stop_lost_breach": "손절 주문 소실 후 손절가 돌파 정리", "emergency": "비상 전체 정리",
+    "dust_entry": "소액 부분 체결 정리", "time_exit": "24시간 보유 청산", "take_profit": "익절",
+    "be_stop": "1차 익절 후 본절", "be_stop_breach": "본절 손절가 돌파 정리",
+    "trail_stop": "추적 손절", "trail_stop_breach": "추적 손절가 돌파 정리",
+    "daily_loss_halt": "일일 손실 한도 전체 정리", "manual_close": "수동 개입 정리",
+}
 
 
 def kst(ms) -> str | None:

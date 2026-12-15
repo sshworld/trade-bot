@@ -116,7 +116,7 @@ def test_h7t_partial_fill_stop_sized_no_chase(backend):
     for _ in range(3):                                          # more touches: the unfilled rest is never chased
         touch(eng, DOGE, trig * 1.001)
     assert len(entry_calls(backend, DOGE)) == 1
-    assert any("나머지 취소·추격 안 함" in m for m in eng.tg.sent)
+    assert any(f"주문 수량 {j['planned_qty']} 중 부분 체결 · 잔여 주문 취소" in m for m in eng.tg.sent)
     backend.assert_safe()
 
 

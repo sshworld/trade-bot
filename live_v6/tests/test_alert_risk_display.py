@@ -16,11 +16,15 @@ from .fakes import FakeExchange
 from .test_sizing_minorder import _eng
 
 
-def _expected_pct(eng, sym) -> str:
+def _expected_loss(eng, sym):
     j, p = eng.st["pos"][sym], eng.cfg.sizing
-    qty, fill, stop, w = (Decimal(j[k]) for k in ("qty", "entry_px", "stop_px", "wallet_at_entry"))
-    loss = (fill - stop) * qty + qty * fill * (2 * TAKER_FEE + Decimal(str(p.entry_slippage)) + Decimal(str(p.stop_slippage)))
-    return f"{loss / w * 100:.2f}"
+    qty, fill, stop = (Decimal(j[k]) for k in ("qty", "entry_px", "stop_px"))
+    return abs(fill - stop) * qty + qty * fill * (2 * TAKER_FEE + Decimal(str(p.entry_slippage)) + Decimal(str(p.stop_slippage)))
+
+
+def _expected_pct(eng, sym) -> str:
+    wallet = Decimal(eng.st["pos"][sym]["wallet_at_entry"])
+    return f"{_expected_loss(eng, sym) / wallet * 100:.2f}"
 
 
 def _alert(eng):
@@ -33,7 +37,7 @@ def test_entry_alert_shows_actual_risk_normal_path(offline):
     assert eng.st["pos"]["DOGEUSDT"] and eng.cfg.sizing.risk_pct == 0.5
     pct, a = _expected_pct(eng, "DOGEUSDT"), _alert(eng)
     assert pct != "0.50"                                    # fees push the actual loss above the configured 0.5 %
-    assert f"({pct}%)" in a and "(0.5%)" not in a, a
+    assert f"(지갑의 {pct}%)" in a and "(지갑의 0.5%)" not in a, a
 
 
 def test_entry_alert_shows_actual_risk_min_order_path(offline):
@@ -43,21 +47,21 @@ def test_entry_alert_shows_actual_risk_min_order_path(offline):
     assert eng.st["pos"]["BTCUSDT"]["qty"] == "0.001"
     pct, a = _expected_pct(eng, "BTCUSDT"), _alert(eng)
     assert Decimal("1.3") < Decimal(pct) < Decimal("1.6"), pct
-    assert f"({pct}%)" in a and "(0.5%)" not in a, a
+    assert f"(지갑의 {pct}%)" in a and "(지갑의 0.5%)" not in a, a
 
 
-def test_rest_of_entry_alert_unchanged(offline):
+def test_entry_alert_amount_and_wallet_percentage_include_the_same_costs(offline):
     eng = _eng(offline)
     assert eng.enter("DOGEUSDT", Decimal("0.0045"), unique_T())
     j, a = eng.st["pos"]["DOGEUSDT"], _alert(eng)
-    head = f"🟢 진입 DOGEUSDT 롱 · 수량 {j['qty']} · 체결가 {j['entry_px']}\n손절 {j['stop_px']} · {j['lev']}x · 위험 "
-    assert head in a and a.endswith(f"{Decimal(j['risk_usdt']):.4f} USDT ({_expected_pct(eng, 'DOGEUSDT')}%)"), a
+    head = f"🟢 진입 DOGE 롱 · {j['qty']} @ {j['entry_px']}\n손절 {j['stop_px']}"
+    assert head in a and f"레버리지 {j['lev']}배" in a
+    assert f"손절·비용 포함 위험 {_expected_loss(eng, 'DOGEUSDT'):.2f} USDT (지갑의 {_expected_pct(eng, 'DOGEUSDT')}%)" in a
 
 
 @pytest.mark.parametrize("bad", ["0", None], ids=["wallet_0", "wallet_missing"])
-def test_alert_falls_back_to_configured_label_when_actual_risk_fails(offline, tmp_path_factory, caplog, bad):
-    """TA deploy condition: the display can never stop or delay the trade. wallet_at_entry 0 / missing → the entry and
-    its exchange stop proceed unchanged, the alert is still sent with the old configured `(0.5%)`, one warning logged."""
+def test_alert_keeps_actual_amount_when_wallet_percentage_unavailable(offline, tmp_path_factory, caplog, bad):
+    """A missing wallet affects only the percentage. The actual loss and exchange protection remain available."""
     ref = _eng(Backend("offline", FakeExchange(), tmp=tmp_path_factory.mktemp("ctl")))   # control: same signal, untampered
     assert ref.enter("DOGEUSDT", Decimal("0.0045"), unique_T())
     jr = ref.st["pos"]["DOGEUSDT"]
@@ -79,6 +83,6 @@ def test_alert_falls_back_to_configured_label_when_actual_risk_fails(offline, tm
     assert eng.find_stop(Decimal(j["qty"]), offline.inner.open_orders("DOGEUSDT")) is not None   # exchange stop live
     assert not eng.st["intents"]
     a = _alert(eng)
-    assert a.endswith(" USDT (0.5%)"), a
+    assert f"{_expected_loss(eng, 'DOGEUSDT'):.2f} USDT (지갑 비율 확인 불가)" in a, a
     warns = [r for r in caplog.records if r.levelno == logging.WARNING and "actual risk" in r.getMessage()]
     assert len(warns) == 1, [r.getMessage() for r in caplog.records]

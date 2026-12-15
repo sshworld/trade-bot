@@ -44,6 +44,7 @@ def telegram_check(n: Notifier) -> int:
     if not n.configured:
         print("telegram-check: missing env: " + ", ".join(n.missing_env()))
         return 2
+    n._background = False                     # the check must report the real delivery result
     ok = n.send("✅ live_v6 텔레그램 연결 확인 (go-live 점검 1회 메시지)", kind="telegram_check")
     print("sent" if ok else "send failed")
     return 0 if ok else 1
@@ -258,4 +259,7 @@ def run(network=None):
         cmd.stop()
     for st in streams:
         st.stop()
-    eng.tg.send("⏹ live_v6 종료 (거래소 손절은 그대로 유지)")
+    eng.notify("⏹ 봇 종료 · 거래소 손절 유지", silent=True)
+    drain = getattr(eng.tg, "drain", None)
+    if callable(drain):
+        drain(5.0)

@@ -188,10 +188,19 @@ def test_short_flat_hold_alerts_but_never_commits(offline, monkeypatch, scheme):
     eng = _scheme_engine(offline, scheme)
     eng.st["pos"][SOL] = j
     _wire(offline, fills)
+    now = eng.now_ms()
+    monkeypatch.setattr(eng, "now_ms", lambda: now)
+    eng.record_close(SOL, "stop_loss")
+    now += 59_999
+    eng.record_close(SOL, "stop_loss")
+    assert not any(HOLD in m for m in eng.tg.sent)
+    now += 1
+    eng.record_close(SOL, "stop_loss")
+    assert sum(HOLD in m for m in eng.tg.sent) == 1
     for _ in range(CLOSE_HOLD_MAX):
         eng.record_close(SOL, "stop_loss")
         assert SOL in eng.st["pos"] and not eng.meta.get("trades")
-    assert sum(1 for m in eng.tg.sent if HOLD in m) == 2          # once at the start, once at the bound
+    assert sum(1 for m in eng.tg.sent if HOLD in m) == 2          # once after 60 seconds, once at the next bound
     eng.record_close(SOL, "stop_loss")
     assert SOL in eng.st["pos"] and not eng.meta.get("trades")
     assert sum(1 for m in eng.tg.sent if HOLD in m) == 2          # rate-limited: not every reconcile
@@ -385,6 +394,11 @@ def test_flat_timeout_with_no_fills_alerts_and_blocks(offline, monkeypatch, sche
     sym = DOGE
     offline.inner.pos.pop(sym, None)                         # flat, but no exit fill was produced
     assert offline.amt(sym) == 0
+    now = eng.now_ms()
+    monkeypatch.setattr(eng, "now_ms", lambda: now)
+    eng.reconcile()
+    assert not any(HOLD in m for m in eng.tg.sent)
+    now += 60_000
     for _ in range(CLOSE_HOLD_MAX + 1):
         eng.reconcile()
     assert sym in eng.st["pos"] and not eng.meta.get("trades")

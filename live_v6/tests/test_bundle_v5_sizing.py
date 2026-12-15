@@ -447,14 +447,16 @@ def test_changed_sizing_is_reported_at_the_start_and_only_then():
     said = []
     ctx = types.SimpleNamespace(meta={}, notify=lambda text, kind=None: said.append(text))
     fixed = BundleConfig(risk_pct=(2, 0, 0, 9), margin="pooled")
-    BundleV5(state={"drv": snap}, market=_NoMarket(), cfg=fixed).on_start(ctx)
-    assert len(said) == 1 and "M 2%" in said[0] and "H 9%" in said[0] and "pooled" in said[0] and "IV" in said[0]
+    changed = BundleV5(state={"drv": dict(snap)}, market=_NoMarket(), cfg=fixed)
+    diff = changed.on_start(ctx)
+    assert "경제지표 발표 위험 2%" in diff and "신고가 돌파 위험 9%" in diff and "공동" in diff and "변동성 가중" in diff
+    assert not said                    # engine appends the diff to its single start message
     same = BundleV5(state={"drv": snap}, market=_NoMarket(), cfg=BundleConfig())
-    same.on_start(ctx)
+    assert not same.on_start(ctx)
     old = dict(snap)
-    del old["sizing"]                                                       # a state from before this field: no notice
-    BundleV5(state={"drv": old}, market=_NoMarket(), cfg=fixed).on_start(ctx)
-    assert len(said) == 1
+    del old["sizing"]                   # a state from before this field: no notice
+    assert not BundleV5(state={"drv": old}, market=_NoMarket(), cfg=fixed).on_start(ctx)
+    assert not said
 
 
 # ───────────────────────── research match (fixture made by the k2 research engine) ─────────────────────────

@@ -70,14 +70,18 @@ def test_entry_and_exit_messages():
     assert eng.enter(DOGE, Decimal("0.0045"), int(time.time()) * 1000)
     j = eng.st["pos"][DOGE]
     ent = next(m for m in tg.sent if m.startswith("🟢"))
-    for part in ("진입 DOGEUSDT 롱", f"수량 {j['qty']}", f"체결가 {j['entry_px']}", f"손절 {j['stop_px']}", "위험"):
+    for part in ("진입 DOGE 롱", f"{j['qty']} @ {j['entry_px']}", f"손절 {j['stop_px']}", "위험", "평가", "지갑"):
         assert part in ent, (part, ent)
     eng.ex.set_price(DOGE, "0.16")
     assert eng.close(DOGE, "signal_exit")
     ex = next(m for m in tg.sent if m.startswith("🔵") or m.startswith("🔴"))
-    for part in ("청산 DOGEUSDT 롱", "M20 채널 청산", f"수량 {j['qty']}", f"{j['entry_px']} → 0.16", f"손절 {j['stop_px']}",
-                 "순손익 +", "R", "수수료"):
+    trade = eng.meta["trades"][-1]
+    wallet = eng.ex.wallet
+    assert wallet != Decimal(eng.meta["wallet"])
+    for part in ("청산 DOGE 롱", "20봉 채널 청산", "보유", f"순손익 {Decimal(trade['net']):+.2f} USDT",
+                 f"({Decimal(trade['R']):+.2f}R)", "수수료", "펀딩"):
         assert part in ex, (part, ex)
+    assert "지갑" not in ex          # no extra account read at booking; the 4h status / daily summary show the wallet
     assert any(d["text"] == ex for _, d in post.calls)          # really handed to the sender
 
 
@@ -102,7 +106,7 @@ def test_daily_settlement_and_heartbeat():
     eng, tg = eng_with(post, clk)
     assert eng.cfg.heartbeat_s == Settings().heartbeat_s
     eng.tick()
-    assert any(m.startswith("💓 작동 중") for m in tg.sent)
+    assert any(m.startswith("💓 4시간 상태") for m in tg.sent)
     assert eng.enter(DOGE, Decimal("0.0045"), int(clk.t) * 1000)
     eng.ex.set_price(DOGE, "0.14")
     eng.close(DOGE, "signal_exit")
@@ -111,8 +115,8 @@ def test_daily_settlement_and_heartbeat():
     clk.t = midnight.timestamp() + 60  # 00:01 KST next day → settlement of today
     eng.tick()
     s = next(m for m in tg.sent if m.startswith("📊"))
-    assert f"일일 결산 {today:%Y-%m-%d} (KST)" in s and "청산 1건" in s and "실현 순손익 -" in s
-    assert "DOGEUSDT M20 채널 청산" in s and "min_notional 1" in s and "보유: 없음" in s
+    assert f"일일 결산 {today:%m-%d} (KST)" in s and "청산 1건" in s and "거래 순손익 -" in s
+    assert "DOGE 롱 20봉 채널 청산" in s and "거래소 최소 주문금액 미달" in s and "1회" in s and "보유: 없음" in s
     eng.tick()
     assert sum(m.startswith("📊") for m in tg.sent) == 1     # once per day
     n_hb = sum(m.startswith("💓") for m in tg.sent)
@@ -175,7 +179,7 @@ def test_alerts_log_has_event_and_decision_timestamps(tmp_path):
     for r in recs:
         assert set(r) >= {"event_ts", "decision_ts", "delay_s", "type", "text"} and r["text"]
     ent = next(r for r in recs if r["type"] == "entry")
-    assert ent["text"].startswith("🟢 진입 DOGEUSDT") and abs(ent["delay_s"] - 1.5) < 0.01
+    assert ent["text"].startswith("🟢 진입 DOGE 롱") and abs(ent["delay_s"] - 1.5) < 0.01
     tr = next(r for r in recs if r["type"] == "alert" and "일시 장애" in r["text"])
     assert 60 < tr["delay_s"] < 62                                       # event = fault start, decision = alert time
     from datetime import datetime
@@ -188,3 +192,20 @@ def test_telegram_check_live_only_one_message(capsys):
     assert telegram_check(Notifier("1:T", "42", post=post, mode="testnet")) == 2 and not post.calls
     assert telegram_check(Notifier("1:T", "42", post=post, mode="live")) == 0
     assert len(post.calls) == 1 and "연결 확인" in post.calls[0][1]["text"]
+
+
+def test_real_http_sender_never_blocks_the_caller(monkeypatch):
+    import threading
+    from live_v6 import notify as N
+    gate, posted = threading.Event(), []
+    def slow(url, data, timeout):
+        gate.wait(5)
+        posted.append(data)
+    monkeypatch.setattr(N, "_http_post", slow)
+    n = N.Notifier("t", "c", mode="live")
+    t0 = time.monotonic()
+    assert n.send("📌 test", silent=True)
+    assert time.monotonic() - t0 < .5 and not posted       # queued, the trading thread moves on
+    gate.set()
+    n.drain(2)
+    assert posted and posted[0]["disable_notification"] == "true"
