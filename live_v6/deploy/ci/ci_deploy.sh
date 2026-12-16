@@ -213,9 +213,18 @@ unit_strategy() {   # LIVE_V6_STRATEGY of the running process (/proc/<pid>/envir
 
 state_counts() {    # → "intents=<n> postonly_pending=<n>" ; n=-1 if the state is unreadable
   python3 - "$STATE" <<'PY'
-import json, sys
+import json, os, sys
 try:
     it = json.load(open(sys.argv[1])).get("intents") or {}
+    if os.environ.get("CI_ALLOW_RESTING_V") == "1":
+        # One-shot, manual root use only: the first deploy of the pause-aware bot (the running release cannot honour
+        # DEPLOY_PAUSE). Only a V maker quote with nothing filled or observed is ignored; the runner cancels it on stop.
+        def idle_v(v):
+            p = v.get("pending") if isinstance(v, dict) else None
+            return (isinstance(v, dict) and v.get("v_quote") and isinstance(p, dict)
+                    and str(p.get("filled") or "0") in ("0", "0.0") and not p.get("executed_qty")
+                    and not v.get("v_trade_seen") and not v.get("observed_qty") and not v.get("v_stop_gone"))
+        it = {k: v for k, v in it.items() if not idle_v(v)}
     print("intents=%d postonly_pending=%d" % (len(it), sum(1 for v in it.values() if isinstance(v, dict) and v.get("pending"))))
 except FileNotFoundError:
     print("intents=0 postonly_pending=0")

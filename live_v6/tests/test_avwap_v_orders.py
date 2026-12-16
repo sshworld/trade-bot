@@ -630,3 +630,27 @@ def test_deploy_pause_notices_survive_restart(desk):
     restored.tick()
     assert [text for bot in (eng, restored) for text in bot.tg.sent if "배포 준비" in text] == [
         "⏸ 배포 준비 · 대기 지정가 잠시 내림", "▶️ 배포 준비 해제"]
+
+
+def test_stale_deploy_pause_file_is_ignored_with_one_alert(tmp_path):
+    import os
+    from live_v6.engine import V6Engine
+    f = tmp_path / "DEPLOY_PAUSE"
+    f.write_text("")
+    class E:
+        PAUSE_MAX_S = V6Engine.PAUSE_MAX_S
+        _pause_requested = V6Engine._pause_requested
+        def __init__(self):
+            self.pause_file, self.meta, self.alerts = str(f), {}, []
+        def clock(self):
+            return os.path.getmtime(f) + self.now
+        def alert(self, *a):
+            self.alerts.append(a)
+    e = E()
+    e.now = 60
+    assert e._pause_requested() and not e.alerts
+    e.now = 46 * 60
+    assert not e._pause_requested() and not e._pause_requested()
+    assert len(e.alerts) == 1
+    f.unlink()
+    assert not e._pause_requested()

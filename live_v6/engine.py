@@ -427,8 +427,23 @@ class V6Engine:
                            f"{r}: {self.blocks[r]} · 거래소 손절 유지",
                            event_ms=int(self._block_since.get(r, now) * 1000))
 
+    PAUSE_MAX_S = 45 * 60   # a deploy clears it within ~25 min; older means the CI job died (SIGKILL, reboot)
+
     def _pause_requested(self) -> bool:
-        return bool(self.pause_file and os.path.exists(self.pause_file))
+        if not self.pause_file:
+            return False
+        try:
+            age = self.clock() - os.path.getmtime(self.pause_file)
+        except OSError:
+            return False
+        if age > self.PAUSE_MAX_S:
+            if not self.meta.get("deploy_pause_stale"):
+                self.meta["deploy_pause_stale"] = True
+                self.alert("배포 준비 신호가 45분 넘게 남아 무시하고 거래 재개",
+                           f"{self.pause_file} 를 확인해 주세요 (배포 작업이 중간에 끊긴 것으로 보임)")
+            return False
+        self.meta.pop("deploy_pause_stale", None)
+        return True
 
     def _check_deploy_pause(self):
         paused = self._pause_requested()
