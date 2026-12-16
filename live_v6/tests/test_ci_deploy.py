@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,7 @@ class World:
         e.update(CI_ROOT=str(self.root), CI_TEST_BIN=str(self.bin), FAKE_DIR=str(self.fake), CI_POLL_S="1",
                  CI_VERIFY_TIMEOUT="3", CI_STABLE_S="0", CI_INTENT_WAIT="0", CI_INTENT_TRIES="2", **env)
         r = subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=120)
+        assert not self.state.with_name("DEPLOY_PAUSE").exists(), r.stdout + r.stderr
         return r.returncode, r.stdout + r.stderr
 
     def deploy(self, sha=NEW, **kw):
@@ -261,10 +263,46 @@ def test_deploy_ok_swaps_restarts_pending_marker_and_telegram_release_notes(w):
     assert "bundle_v5" in w.calls().split("systemd-run ")[-1]      # import check gets the unit's strategy
 
 
+def test_deploy_waits_for_bot_to_withdraw_resting_v_quote(w):
+    pause = w.state.with_name("DEPLOY_PAUSE")
+    w.write_state(intents={"v": {"sym": "ETHUSDT", "v_quote": {"i": 1}, "pending": {"ocid": "x"}}})
+
+    def withdraw():
+        deadline = time.monotonic() + 5
+        while not pause.exists():
+            if time.monotonic() >= deadline:
+                pytest.fail("pause not requested")
+            time.sleep(.001)
+        assert pause.stat().st_mode & 0o777 == 0o644
+        state = json.loads(w.state.read_text())
+        state["intents"].clear()
+        tmp = w.state.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(w.state)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        bot = pool.submit(withdraw)
+        rc, out = w.deploy()
+        bot.result()
+    assert rc == 0 and w.current() == NEW, out
+    assert out.count("pause requested") == out.count("pause cleared") == 1
+
+
+def test_manual_rollback_pause_cleared_on_timeout(w):
+    w.release(NEW)
+    (w.app / "current").unlink()
+    w.current(NEW)
+    w.write_state(intents={"busy": {"sym": "BTCUSDT"}})
+    rc, out = w.run("rollback", "live")
+    assert rc == 11 and "pause requested" in out and "pause cleared" in out, out
+    assert w.current() == NEW
+
+
 def test_dry_run_changes_nothing(w):
     rc, out = w.run("deploy", "live", NEW, str(w.tar()), "--dry-run")
     assert rc == 0, out
     nothing_changed(w, out)
+    assert "pause requested" not in out
     assert not (w.app / NEW).exists() and "DRY-RUN would" in out
 
 

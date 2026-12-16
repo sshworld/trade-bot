@@ -213,9 +213,18 @@ unit_strategy() {   # LIVE_V6_STRATEGY of the running process (/proc/<pid>/envir
 
 state_counts() {    # → "intents=<n> postonly_pending=<n>" ; n=-1 if the state is unreadable
   python3 - "$STATE" <<'PY'
-import json, sys
+import json, os, sys
 try:
     it = json.load(open(sys.argv[1])).get("intents") or {}
+    if os.environ.get("CI_ALLOW_RESTING_V") == "1":
+        # One-shot, manual root use only: the first deploy of the pause-aware bot (the running release cannot honour
+        # DEPLOY_PAUSE). Only a V maker quote with nothing filled or observed is ignored; the runner cancels it on stop.
+        def idle_v(v):
+            p = v.get("pending") if isinstance(v, dict) else None
+            return (isinstance(v, dict) and v.get("v_quote") and isinstance(p, dict)
+                    and str(p.get("filled") or "0") in ("0", "0.0") and not p.get("executed_qty")
+                    and not v.get("v_trade_seen") and not v.get("observed_qty") and not v.get("v_stop_gone"))
+        it = {k: v for k, v in it.items() if not idle_v(v)}
     print("intents=%d postonly_pending=%d" % (len(it), sum(1 for v in it.values() if isinstance(v, dict) and v.get("pending"))))
 except FileNotFoundError:
     print("intents=0 postonly_pending=0")
@@ -293,6 +302,21 @@ except Exception:
   [ "$SIM_STOPS" = 1 ] && { log "SIMULATED: verify-stops reports an unprotected position (testnet drill)"; rc=1; }
   log "verify-stops exit=$rc"
   return $rc
+}
+
+request_pause() {
+  PAUSE_FILE="$(dirname "$STATE")/DEPLOY_PAUSE"
+  # Create a fresh root-owned file (umask 022), never truncate a link in the bot's directory.
+  rm -f -- "$PAUSE_FILE"
+  (set -C; : > "$PAUSE_FILE")
+  log "pause requested"
+}
+
+clear_pause() {
+  [ -n "$PAUSE_FILE" ] || return 0
+  rm -f -- "$PAUSE_FILE" || return 1
+  PAUSE_FILE=""
+  log "pause cleared"
 }
 
 wait_quiet() {      # planned restarts only: no entry in flight (state.intents empty — this includes resting post-only entries)
@@ -383,8 +407,12 @@ do_rollback() {    # $1 = reason, $2 = auto(1: failure path, no waiting) / manua
   fi
   log "ROLLBACK to $prev ($(release_sha "$prev")) (reason: $reason)"
   if [ "$auto" != 1 ]; then
-    [ $DRY = 1 ] && log "DRY-RUN: entry-in-flight check now: $(state_counts)" || \
+    if [ $DRY = 1 ]; then
+      log "DRY-RUN: entry-in-flight check now: $(state_counts)"
+    else
+      request_pause
       wait_quiet || die "an entry stayed in flight — manual rollback refused, nothing changed" 11
+    fi
   fi
   if ! verify_stops; then
     [ "$auto" = 1 ] && stop_and_alert "stops NOT verified before rollback ($reason)" 5
@@ -394,6 +422,7 @@ do_rollback() {    # $1 = reason, $2 = auto(1: failure path, no waiting) / manua
   swap_to "$prev" || stop_and_alert "symlink swap to $prev failed during rollback ($reason)" 6
   echo "$bad" > "$APP/PREVIOUS"
   if restart_and_verify "$SIM_RB_FAIL" "$halt"; then
+    clear_pause
     log "rollback to $prev verified"
   else
     revoke_marker "$prev" "rollback target failed its own verification ($reason)" || log "could not revoke the marker of $prev"
@@ -425,9 +454,10 @@ print("\n".join("- " + l for l in lines[:30]) + ("\n… (+%d)" % (len(lines) - 3
 PY
 }
 
-CHANGED=0; ALERTED=0; STAGE=""
+CHANGED=0; ALERTED=0; STAGE=""; PAUSE_FILE=""
 on_exit() {        # safety net: an unexpected exit (set -e) after the release was swapped must never go unnoticed
   local rc=$?
+  clear_pause || log "ERROR: failed to remove $PAUSE_FILE"
   [ -n "$STAGE" ] && rm -rf "$STAGE"
   if [ "$rc" -ne 0 ] && [ "$CHANGED" = 1 ] && [ "$ALERTED" = 0 ]; then
     ALERTED=1
@@ -575,6 +605,7 @@ print('import ok: strategy', name)" "$STRAT" \
       log "$APP/$SHA already installed (reusing; marker $(marker_ok "$SHA" && echo present || echo absent))"
     fi
     # 5. quiet point: no entry in flight, stops verified — then restart at once
+    request_pause
     for attempt in 1 2 3; do      # an entry can start while stops are checked → re-check right before the swap
       wait_quiet || refuse "an entry stayed in flight for $(( INTENT_TRIES * INTENT_WAIT ))s ($(state_counts))" 11
       verify_stops || refuse "exchange stops NOT verified for every open position" 5
@@ -592,6 +623,7 @@ print('import ok: strategy', name)" "$STRAT" \
       ALERTED=1; refuse "symlink swap to $SHA failed (current=$(current_dir)) — no restart" 2
     fi
     if restart_and_verify "$SIM_FAIL" "$PRE_HALT"; then
+      clear_pause
       write_pending "$SHA" "$SHA" "$STRAT" "$PRE_HALT" "$VERIFIED_MSG"
       tg_send "✅ [CI 배포·$TARGET] 배포 완료 — ${SHA:0:12} (전략 $STRAT)
 이전 릴리스: ${CUR:0:12} · 검증: $VERIFIED_MSG
