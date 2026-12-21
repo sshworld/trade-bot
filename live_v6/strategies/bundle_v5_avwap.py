@@ -376,7 +376,7 @@ class Sleeve:
         if self.qvol_min and self._qvol(sym, line) < self.qvol_min:
             return None, "weak_leg_volume"
         atr = atrs.get(quote_day, 0.)
-        opening = self.market.bar(sym, i, forming=True)
+        opening = self.market.opening(sym, i)
         if opening is None:
             raise FormingMinuteNotPublished(f"{sym} V forming minute {i}")
         if opening["t"] != i or not opening.get("ok", True):

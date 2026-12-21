@@ -88,6 +88,8 @@ class RestMarket(Market):
         self.clock = clock
         self.notify = notify or (lambda text: None)
         self._k: dict = {}           # (sym, mark) → {minute: bar}
+        self._ws_open: dict = {}     # sym → {minute: open} from the contract 1m kline stream (live engine only)
+        self._ws_checked: dict = {}  # sym → minutes whose stream open was compared with the closed REST bar
         self._fund: dict = {}        # sym → {minute: Σrate}
         self._fund_at: dict = {}
         self._prem: dict = {}        # sym → (nextFundingTime minute, lastFundingRate) seen before settlement
@@ -109,9 +111,16 @@ class RestMarket(Market):
         rows = self.r.get(path, {"symbol": sym, "interval": "1m", "startTime": (i - 30) * 60000, "limit": 120})
         now = self.clock() * 1000
         d = self._k.setdefault((sym, mark), {})
+        stream = {} if mark else self._ws_open.get(sym, {})
+        checked = self._ws_checked.setdefault(sym, set())
         prev = None
         for row in rows:
             b = _bar(row, mark)
+            o = stream.get(b["t"])
+            if o is not None and b["close_ms"] < now and b["t"] not in checked:
+                checked.add(b["t"])
+                if o != b["o"]:
+                    log.warning("%s 1m open %d: stream %s != REST %s", sym, b["t"], o, b["o"])
             if prev is not None and b["t"] > prev["t"] + 1:
                 for m in range(prev["t"] + 1, b["t"]):
                     d.setdefault(m, dict(t=m, o=prev["c"], h=prev["c"], l=prev["c"], c=prev["c"], qv=0.0, ok=False,
@@ -138,6 +147,21 @@ class RestMarket(Market):
 
     def bar(self, sym, i, forming=False):
         return self._get_bar(sym, i, False, forming)
+
+    def stream_open(self, sym, i, o):
+        d = self._ws_open.setdefault(sym, {})
+        d.setdefault(i, o)
+        checked = self._ws_checked.setdefault(sym, set())
+        newest = max(d)
+        for m in [m for m in d if m < newest - 5]:
+            del d[m]
+            checked.discard(m)
+
+    def opening(self, sym, i):
+        o = self._ws_open.get(sym, {}).get(i)
+        if o is not None:
+            return dict(t=i, o=o, ok=True, forming=True)
+        return self.bar(sym, i, forming=True)
 
     def mark(self, sym, i, forming=False):
         return self._get_bar(sym, i, True, forming)
