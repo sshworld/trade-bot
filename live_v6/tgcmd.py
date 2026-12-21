@@ -5,7 +5,7 @@
   * only chat id ALLOWED_CHAT (성헌) is answered; every command (any chat) is audited without storing chat identifiers.
   * long-poll getUpdates (timeout 50 s) on a daemon thread; replies go out on a second daemon thread. The engine
     thread only builds the reply text from in-memory state (no REST, no blocking) via `poll()` (runner loop hook).
-  * any failure (network, 409 conflict, bad JSON) is logged by type only (the token is in the URL) with backoff;
+  * polling failures log only the exception type and HTTP status when available (the token is in the URL) with backoff;
     nothing here can raise into, block or crash the engine."""
 from __future__ import annotations
 
@@ -217,6 +217,10 @@ def reply_for(eng, text: str) -> str:
     return handler(eng) if handler else more_text()
 
 
+class TelegramConflict(RuntimeError):
+    pass
+
+
 class CommandBot:
     def __init__(self, token: str, eng, allowed_chat: int = ALLOWED_CHAT, log_path: str | None = None,
                  http=None, poll_timeout: int = 50, clock=time.time):
@@ -235,7 +239,7 @@ class CommandBot:
         r = self.http.post(f"https://api.telegram.org/bot{self.token}/{method}", data=params,
                            timeout=self.poll_timeout + 15 if method == "getUpdates" else 10)
         if r.status_code == 409:
-            raise RuntimeError("409 conflict (another getUpdates poller or a webhook)")
+            raise TelegramConflict("409 conflict (another getUpdates poller or a webhook)")
         r.raise_for_status()
         body = r.json()
         if not body.get("ok"):
@@ -284,6 +288,7 @@ class CommandBot:
 
     def _poll_loop(self):
         backoff = 5.0
+        fails = 0
         try:
             self._skip_backlog()                          # commands sent while the bot was down are not replayed
         except Exception as e:  # noqa: BLE001
@@ -292,9 +297,17 @@ class CommandBot:
             try:
                 self.poll_once()
                 backoff = 5.0
+                fails = 0
             except Exception as e:  # noqa: BLE001  (never the exception text: the token is in the URL)
                 self.errors += 1
-                log.error("telegram commands: getUpdates failed (%s) → retry in %.0fs", type(e).__name__, backoff)
+                fails += 1
+                status = 409 if isinstance(e, TelegramConflict) else \
+                    e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+                detail = type(e).__name__
+                if status is not None:
+                    detail += f" HTTP {status}"
+                log_failure = log.error if status in (401, 404, 409) or fails == 3 else log.warning
+                log_failure("telegram commands: getUpdates failed (%s) → retry in %.0fs", detail, backoff)
                 self.stop_flag.wait(backoff)
                 backoff = min(backoff * 2, 120.0)
 

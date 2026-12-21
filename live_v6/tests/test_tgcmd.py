@@ -1,8 +1,12 @@
 """Read-only Telegram commands: mainnet-only start, allowed chat only, every command logged, replies built from memory
 on the engine thread, network failures never raise / block."""
 import json
+import logging
 import time
 from decimal import Decimal
+
+import httpx
+import pytest
 
 from live_v6 import tgcmd
 from live_v6.notify import Notifier
@@ -98,6 +102,58 @@ def test_network_failure_never_raises_and_backs_off(offline):
     bot.stop()
     assert bot.errors >= 1 and http.calls.count("getUpdates") <= 3     # backoff (5 s), no hot loop
     bot.poll()                                               # engine hook: nothing queued, no error
+
+
+def _run_polls(caplog, *outcomes):
+    responses = [200, *outcomes]                             # first getUpdates skips the backlog
+    waits = []
+
+    def handler(request):
+        status = responses.pop(0)
+        if status == "timeout":
+            raise httpx.ReadTimeout(f"timed out {request.url}", request=request)
+        return httpx.Response(status, json={"ok": status == 200, "result": []})
+
+    caplog.set_level(logging.DEBUG, logger=tgcmd.log.name)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        bot = tgcmd.CommandBot("fake-poll-token", eng=None, http=http)
+        bot.stop_flag.is_set = lambda: not responses or len(waits) > 20
+        bot.stop_flag.wait = waits.append
+        bot._poll_loop()
+    assert bot.errors == sum(status != 200 for status in outcomes)
+    assert bot.token not in caplog.text and "https://" not in caplog.text
+    return waits
+
+
+def test_two_poll_timeouts_only_warn(caplog):
+    _run_polls(caplog, "timeout", "timeout")
+    assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+    assert all("ReadTimeout" in r.getMessage() for r in caplog.records)
+
+
+def test_only_the_third_consecutive_poll_failure_logs_an_error(caplog):
+    waits = _run_polls(caplog, 502, "timeout", 503, 503, 503, 503, 503)
+    assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING", "ERROR"] + ["WARNING"] * 4
+    assert "502" in caplog.messages[0] and "503" in caplog.messages[2]
+    assert waits == [5, 10, 20, 40, 80, 120, 120]
+
+
+def test_successful_poll_resets_failure_count_and_backoff(caplog):
+    waits = _run_polls(caplog, "timeout", "timeout", 200, "timeout", "timeout")
+    assert [r.levelname for r in caplog.records] == ["WARNING"] * 4
+    assert waits == [5, 10, 5, 10]
+
+
+def test_error_streak_restarts_after_a_successful_poll(caplog):
+    _run_polls(caplog, "timeout", "timeout", "timeout", 200, "timeout", "timeout", "timeout")
+    assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING", "ERROR"] * 2
+
+
+@pytest.mark.parametrize("status", [401, 404, 409])
+def test_auth_or_conflict_logs_an_error_on_the_first_poll(caplog, status):
+    _run_polls(caplog, status)
+    assert [r.levelname for r in caplog.records] == ["ERROR"]
+    assert str(status) in caplog.messages[0]
 
 
 def test_mainnet_only(offline):
