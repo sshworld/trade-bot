@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from live_v6.events import OrderUpdate
+from live_v6.bundle_paper import RestMarket
+from live_v6.events import Kline, OrderUpdate
+from live_v6.exchange import MAINNET_URL, TESTNET_URL
 from live_v6.strategies.bundle_v5 import BundleV5, Market
 from live_v6.strategies.bundle_v5_core import B_EXIT_TERMS, Cand
 from live_v6.strategies.bundle_v5_avwap import EXIT_POLICY, HOLD
@@ -548,6 +550,203 @@ def test_retry_verdict_holds_through_the_commit_check_at_the_window_edge(desk, m
     monkeypatch.setattr(drv, "process", late)
     eng.on_bar_close()
     assert eng.meta["last_bar_close"] == (BASE+3)*60_000 and desk.ex.orders[ocid]["status"] == "NEW"
+
+
+class StreamTape(DogeTape):
+    """REST has not published the forming minutes in `unpublished`; the kline stream may have."""
+    stream_open, opening = RestMarket.stream_open, RestMarket.opening
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._ws_open, self._ws_checked, self.unpublished = {}, {}, set()
+
+    def bar(self, sym, i, forming=False):
+        if forming and i in self.unpublished:
+            self.calls.append(("bar", i, forming))
+            return None
+        return super().bar(sym, i, forming)
+
+    def mark(self, sym, i, forming=False):
+        return None if forming and i in self.unpublished else super().mark(sym, i, forming)
+
+
+def kline(i, o, sym=DOGE, at=250):
+    return Kline(sym, "1m", {"open_time": i*60_000, "open": o, "high": o*1.05, "low": o*.85, "close": o*.9,
+                             "close_time": i*60_000 + 59_999}, False, i*60_000 + at)
+
+
+def run_to_first_quote(desk, tape, events=(), base_url=MAINNET_URL):
+    desk.ex.base_url = base_url
+    eng = desk.start(market=tape)
+    desk.ex.price[DOGE] = D(".165")
+    desk.ex.books = {DOGE: {"bid": D(".16499"), "ask": D(".16501")}}
+    for minute in range(1, 4):
+        desk.now[0] = (BASE+minute)*60+5
+        for ev in events:
+            if ev.bar["open_time"] == (BASE+minute)*60_000:
+                eng.on_event(ev)
+        eng.on_bar_close()
+    return eng
+
+
+def test_stream_open_of_the_minute_quotes_like_rest_without_reading_rest(desk):
+    tape = StreamTape(scale=.0015)
+    tape.unpublished = {BASE+1, BASE+2, BASE+3}
+    eng = run_to_first_quote(desk, tape, [kline(BASE+m, tape.bars[BASE+m]["o"]) for m in range(1, 4)])
+    _, cid = pending(eng)
+    order = desk.ex.orders[cid]
+    assert (order["price"], order["orig_qty"]) == (D(".15150"), D("1111"))   # as the REST end-to-end test
+    assert eng.meta["last_bar_close"] == (BASE+3)*60_000
+    assert not [c for c in tape.calls if c[0] == "bar" and c[2]]
+
+
+def test_testnet_stream_open_is_not_used_and_the_minute_retries(desk):
+    tape = StreamTape(scale=.0015)
+    tape.unpublished = {BASE+1, BASE+2, BASE+3}
+    eng = run_to_first_quote(desk, tape, [kline(BASE+m, tape.bars[BASE+m]["o"]) for m in range(1, 4)],
+                             base_url=TESTNET_URL)
+    assert eng.st["intents"] == {} and tape._ws_open == {}
+    assert eng.meta["last_bar_close"] == (BASE+2)*60_000 and ("bar", BASE+3, True) in tape.calls
+
+
+def test_stream_open_of_another_minute_is_not_used_and_the_minute_retries(desk):
+    tape = StreamTape(scale=.0015)
+    tape.bars[BASE+3]["l"] = 101.1 * .0015
+    eng = run_to_first_quote(desk, tape)
+    tape.unpublished = {BASE+4}
+    eng.on_event(kline(BASE+3, tape.bars[BASE+4]["o"]))
+    eng.on_event(kline(BASE+5, tape.bars[BASE+4]["o"]))
+    desk.now[0] = (BASE+4)*60+4
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+3)*60_000
+    assert ("bar", BASE+4, True) in tape.calls
+
+
+def test_held_v_position_still_waits_for_the_rest_forming_bar_after_the_stream_open(desk):
+    tape = StreamTape(scale=.0015)
+    eng = run_to_first_quote(desk, tape)
+    _, cid = pending(eng)
+    desk.ex.fill_limit(cid, 30)
+    eng.on_event(OrderUpdate(DOGE, {"c": cid, "x": "TRADE"}, eng.now_ms()))
+    tape.unpublished = {BASE+4}
+    desk.now[0] = (BASE+4)*60+4
+    eng.on_event(kline(BASE+4, tape.bars[BASE+4]["o"]))
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+3)*60_000
+    tape.unpublished = set()
+    eng.on_bar_close()
+    assert eng.meta["last_bar_close"] == (BASE+4)*60_000
+    assert len(eng.strategy.drv.book.positions()) == 1
+
+
+class Feed:
+    def __init__(self, rows):
+        self.rows, self.calls = rows, []
+
+    def get(self, path, params):
+        self.calls.append(path)
+        return self.rows
+
+
+def kline_row(i, o):
+    return [i*60000, str(o), str(o*1.1), str(o*.9), str(o*1.05), "5", i*60000+59999, "5.5"]
+
+
+def test_rest_market_opening_prefers_the_same_minute_stream_open_then_rest():
+    i = 29_000_000
+    feed = Feed([kline_row(i-1, 1.0), kline_row(i, 1.1)])
+    market = RestMarket(feed, clock=lambda: i*60 + 3)
+    market.stream_open("DOGEUSDT", i, 1.1)
+    market.stream_open("DOGEUSDT", i, 1.15)            # later updates of the same minute keep its first open
+    assert market.opening("DOGEUSDT", i) == dict(t=i, o=1.1, ok=True, forming=True)
+    assert not feed.calls
+    assert market.opening("ETHUSDT", i)["o"] == 1.1 and feed.calls == ["/fapi/v1/klines"]
+    market.stream_open("XRPUSDT", i-1, 9.9)
+    assert market.opening("XRPUSDT", i)["o"] == 1.1 and len(feed.calls) == 2
+
+
+@pytest.mark.parametrize("stream_first", [True, False])
+def test_rest_market_keeps_the_stream_open_after_loading_the_previous_minute(stream_first):
+    i = 29_000_000
+    feed = Feed([kline_row(i-1, 1.0), kline_row(i, 1.0)])
+    market = RestMarket(feed, clock=lambda: i*60 + 3)
+    if stream_first:
+        market.stream_open("DOGEUSDT", i, 1.08)
+    assert market.bar("DOGEUSDT", i-1)["o"] == 1.0
+    if not stream_first:
+        market.stream_open("DOGEUSDT", i, 1.08)
+    assert market.opening("DOGEUSDT", i)["o"] == 1.08 and feed.calls == ["/fapi/v1/klines"]
+
+
+def test_rest_market_keeps_the_stream_open_after_a_mark_price_load():
+    i = 29_000_000
+    feed = Feed([kline_row(i-1, 1.0), kline_row(i, 1.0)])
+    market = RestMarket(feed, clock=lambda: i*60 + 3)
+    market.stream_open("DOGEUSDT", i, 1.08)
+    assert market.mark("DOGEUSDT", i-1)["o"] == 1.0
+    assert market.opening("DOGEUSDT", i)["o"] == 1.08 and feed.calls == ["/fapi/v1/markPriceKlines"]
+
+
+def test_rest_market_keeps_a_minute_whose_stream_open_arrives_after_the_next_minute():
+    i = 29_000_000
+    feed = Feed([])
+    market = RestMarket(feed, clock=lambda: i*60 + 63)
+    market.stream_open("DOGEUSDT", i+1, 1.2)
+    market.stream_open("DOGEUSDT", i, 1.1)
+    market.stream_open("DOGEUSDT", i, 1.15)
+    assert market.opening("DOGEUSDT", i)["o"] == 1.1 and market.opening("DOGEUSDT", i+1)["o"] == 1.2
+    assert not feed.calls
+
+
+def strategy_on(market, pct=.5):
+    return BundleV5(market=market, cfg=config(pct))
+
+
+def test_kline_event_stores_the_open_of_its_own_minute_even_when_it_arrives_in_the_next():
+    i = 29_000_000
+    feed = Feed([])
+    market = RestMarket(feed, clock=lambda: i*60 + 61)
+    ctx = SimpleNamespace(ex=SimpleNamespace(base_url=MAINNET_URL))
+    strategy_on(market).on_event(kline(i, 1.1, at=60_500), ctx)
+    assert market.opening("DOGEUSDT", i) == dict(t=i, o=1.1, ok=True, forming=True)
+    assert market.opening("DOGEUSDT", i+1) is None and feed.calls == ["/fapi/v1/klines"]
+
+
+@pytest.mark.parametrize("pct, base_url", [(0, MAINNET_URL), (.5, TESTNET_URL), (.5, None)])
+def test_kline_event_is_ignored_when_v_is_off_or_the_stream_is_another_market(pct, base_url):
+    market = RestMarket(Feed([]))
+    ctx = SimpleNamespace(ex=SimpleNamespace(base_url=base_url))
+    strategy_on(market, pct).on_event(kline(29_000_000, 1.1), ctx)
+    assert market._ws_open == {}
+
+
+def test_kline_event_is_ignored_by_a_market_without_a_stream():
+    ctx = SimpleNamespace(ex=SimpleNamespace(base_url=MAINNET_URL))
+    assert strategy_on(object()).on_event(kline(29_000_000, 1.1), ctx) == []
+
+
+def test_rest_market_warns_once_when_the_closed_rest_open_differs_from_the_stream(caplog):
+    i = 29_000_000
+    now = [i*60 + 3]
+    feed = Feed([kline_row(i, 1.2)])
+    market = RestMarket(feed, clock=lambda: now[0])
+    market.stream_open("DOGEUSDT", i, 1.2)
+    market.bar("DOGEUSDT", i, forming=True)
+    now[0] = i*60 + 61
+    feed.rows = [kline_row(i, 1.1)]
+    market.bar("DOGEUSDT", i)
+    market.stream_open("DOGEUSDT", i, 1.2)
+    market._load("DOGEUSDT", False, i)
+    assert caplog.text.count("stream 1.2 != REST 1.1") == 1
+    assert market.opening("DOGEUSDT", i)["o"] == 1.2
+
+
+def test_rest_market_does_not_warn_when_the_closed_rest_open_matches_the_stream(caplog):
+    i = 29_000_000
+    market = RestMarket(Feed([kline_row(i, 1.2)]), clock=lambda: i*60 + 61)
+    market.stream_open("DOGEUSDT", i, 1.2)
+    market.bar("DOGEUSDT", i)
+    assert "stream" not in caplog.text
 
 
 def test_deploy_pause_withdraws_blocks_entries_and_resumes(desk, monkeypatch):

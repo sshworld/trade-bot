@@ -30,6 +30,8 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from ..events import Kline
+from ..exchange import MAINNET_URL
 from ..tgtext import balance_line, sizing_diff
 from .base import DataNotReady, Strategy
 from . import bundle_v5_signals as SG
@@ -238,6 +240,8 @@ class Market:
     """Data interface of the driver. Minute index = epoch minute; bars {t, o, h, l, c, qv}."""
 
     def bar(self, sym, i, forming=False): raise NotImplementedError        # contract 1m (forming: open known)
+    def opening(self, sym, i): return self.bar(sym, i, forming=True)        # contract 1m of minute i, only its open used
+    def stream_open(self, sym, i, o): pass                                  # live 1m kline stream: minute i opened at o
     def mark(self, sym, i, forming=False): raise NotImplementedError       # mark-price 1m
     def funding(self, sym, i): raise NotImplementedError                   # Σ funding rates stamped in minute i
     def qvol_rows(self, sym, interval, start, end): raise NotImplementedError
@@ -560,7 +564,7 @@ class BundleDriver:
                 crossing = {}
                 try:
                     sig, why = self.v.signal(sym, i, getattr(self.book, "v_filled", {}).get(sym))
-                    opening = self.v.market.bar(sym, i, forming=True) if sig else None
+                    opening = self.v.market.opening(sym, i) if sig else None
                     if sig and sig["sd"] * (opening["o"] - sig["e"]) <= 0:
                         crossing = dict(confirmed=(sig.get("info") or {}).get("confirmed"),
                                         side=sig["sd"], entry=sig["e"], current=opening["o"])
@@ -1253,6 +1257,13 @@ class BundleV5(Strategy):
                     " - last request for this stop; the book still closes at market when the mark passes it" if last else "")
             intents.append({"type": "stop", "sym": c.sym, "stop_px": s["sl"], **self.port.owner(c)})
         self._b_resync = seen
+
+    def on_event(self, ev, ctx):
+        if (isinstance(ev, Kline) and ev.interval == "1m" and not ev.closed and self.port.v_enabled
+                and hasattr(self.market, "stream_open")
+                and getattr(getattr(ctx, "ex", None), "base_url", None) == MAINNET_URL):
+            self.market.stream_open(ev.sym, ev.bar["open_time"] // 60_000, ev.bar["open"])
+        return []
 
     def on_bar_close(self, T, ctx, force=False):
         d = self._driver(ctx)
